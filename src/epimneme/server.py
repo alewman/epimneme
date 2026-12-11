@@ -14,7 +14,7 @@ import json
 import logging
 import os
 from contextlib import asynccontextmanager
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -1527,6 +1527,29 @@ register_skills(mcp)
 # ── MCP Tools ────────────────────────────────────────────────────────────────
 
 
+def _split_list(value: Optional[Union[str, list[str]]], name: str) -> list[str]:
+    """Normalise a list-like MCP argument to a list of non-empty strings.
+
+    Agents send these both ways — ``"a,b"`` and ``["a", "b"]`` — so accept a
+    comma-separated string or a list of strings. Items are stripped and blanks
+    dropped; None, "" and [] give []. Pydantic normally rejects non-string
+    list items before we get here; this is the backstop.
+    """
+    if not value:
+        return []
+    if isinstance(value, str):
+        items = value.split(",")
+    else:
+        bad = [v for v in value if not isinstance(v, str)]
+        if bad:
+            raise ValueError(
+                f"{name} must be a comma-separated string or a list of strings; "
+                f"got non-string item(s): {bad!r}"
+            )
+        items = value
+    return [s for s in (item.strip() for item in items) if s]
+
+
 @mcp.tool()
 async def session_start(
     ctx: Context,
@@ -1596,10 +1619,10 @@ async def remember(
     kind: str = "fact",
     project: Optional[str] = None,
     subject: Optional[str] = None,
-    tags: Optional[str] = None,
+    tags: Optional[Union[str, list[str]]] = None,
     confidence: float = 1.0,
     supersedes: Optional[str] = None,
-    related_to: Optional[str] = None,
+    related_to: Optional[Union[str, list[str]]] = None,
     forget_id: Optional[str] = None,
     session_id: Optional[str] = None,
 ) -> str:
@@ -1622,10 +1645,13 @@ async def remember(
         kind: One of: fact, decision, procedure, pattern, preference, observation, issue
         project: Project name to scope to (omit for cross-project knowledge)
         subject: Topic identifier — a file path, module name, or concept
-        tags: Comma-separated tags (e.g. "auth,security,login")
+        tags: Tags, as a comma-separated string or a list of strings
+              (e.g. "auth,security,login" or ["auth", "security", "login"])
         confidence: 0.0-1.0 certainty (default 1.0, lower if speculative)
         supersedes: ID of a previous memory this corrects or replaces
-        related_to: Comma-separated entity names to link in the knowledge graph
+        related_to: Entity names to link in the knowledge graph, as a
+              comma-separated string or a list of strings
+              (e.g. "auth.py,login" or ["auth.py", "login"])
         forget_id: Pass a memory ID here to mark it obsolete (content becomes the reason)
         session_id: Session ID from session_start (links memory to this session)
     """
@@ -1638,8 +1664,8 @@ async def remember(
     if supersedes:
         await _require_memory_access(auth, supersedes)
 
-    tag_list = [t.strip() for t in tags.split(",")] if tags else []
-    entity_list = [e.strip() for e in related_to.split(",")] if related_to else []
+    tag_list = _split_list(tags, "tags")
+    entity_list = _split_list(related_to, "related_to")
 
     result = await mgr.remember(
         content=content,
@@ -1673,7 +1699,7 @@ async def recall(
     query: str,
     project: Optional[str] = None,
     kind: Optional[str] = None,
-    tags: Optional[str] = None,
+    tags: Optional[Union[str, list[str]]] = None,
     limit: int = 10,
     deep: bool = False,
     assemble: bool = False,
@@ -1688,7 +1714,9 @@ async def recall(
         query: What you're looking for — natural language works best
         project: Scope search to a specific project
         kind: Filter by memory kind (e.g. "decision", "issue")
-        tags: Comma-separated tags to filter by (e.g. "auth,security") — only returns memories with ALL specified tags
+        tags: Tags to filter by, as a comma-separated string or a list of
+              strings (e.g. "auth,security" or ["auth", "security"]) — only
+              returns memories with ALL specified tags
         limit: Maximum results (default 10)
         deep: If True, returns rich context bundle with graph traversal
         assemble: If True, also returns a deterministically assembled context
@@ -1699,7 +1727,7 @@ async def recall(
     await _mcp_enforce_project(ctx, project)
     mgr = get_manager()
 
-    tag_list = [t.strip() for t in tags.split(",") if t.strip()] if tags else None
+    tag_list = _split_list(tags, "tags") or None
 
     if deep:
         bundle = await mgr.get_context(query, project_name=project)
