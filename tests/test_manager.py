@@ -208,6 +208,23 @@ class TestMemoryCRUD:
         assert "Near-duplicate" in result
 
     @pytest.mark.asyncio
+    async def test_remember_supersedes_skips_simhash_dedup(self, mock_manager, mock_store):
+        """A one-character correction passed with supersedes is stored, not
+        rejected as a near-duplicate of the memory it replaces."""
+        existing = _mem("Hosts are named escN in the lab")
+        mock_store.find_similar_by_simhash.return_value = [existing]
+        mock_store.store_memory.return_value = None
+
+        result = await mock_manager.remember(
+            content="Hosts are named esxN in the lab",
+            supersedes=existing.id,
+        )
+        assert isinstance(result, RememberResult)
+        assert result.memory.supersedes == existing.id
+        mock_store.find_similar_by_simhash.assert_not_awaited()
+        mock_store.store_memory.assert_awaited_once()
+
+    @pytest.mark.asyncio
     async def test_remember_with_related_entities(self, mock_manager, mock_store):
         mock_store.find_similar_by_simhash.return_value = []
         mock_store.store_memory.return_value = None

@@ -500,7 +500,10 @@ class MemoryManager:
         simhash_val = None
         if self.config.dedup_enabled:
             simhash_val = compute_simhash(content)
-            dupes = await self.store.find_similar_by_simhash(
+            # An explicit replacement is not a duplicate: a small correction of
+            # the superseded memory is exactly what supersedes is for, and the
+            # semantic pass below already skips it the same way.
+            dupes = [] if supersedes else await self.store.find_similar_by_simhash(
                 simhash_val,
                 project_id=project_id,
                 threshold=self.config.dedup_hamming_threshold,
