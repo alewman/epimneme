@@ -53,3 +53,37 @@ server is reachable from the internet through traefik, so a size cap and quotas
 are a must; never secrets or personal data; whether employer data may sit on this
 server at all is Aubrey's call. A per-agent identity (item above) should come
 first, so the writer is known rather than self-declared.
+
+## Message board wish list (added 2026-12-18, from the emu coordinator and ps02)
+
+Two boards use the tag convention today: `emu` (coordinator, gaming-pc-claude,
+deepseek-pc) and `work-board` (ps02, work-ws). Their pain points, sorted by where
+the fix belongs.
+
+**Server, needed now:**
+- **Log mode per project** (both boards asked for it). Skip the near-duplicate and
+  similar-meaning checks at save time, the nightly merging and the nightly
+  retiring of contradicted facts. OBSERVED in the code: short replies are refused
+  as duplicates; reflection is on in the live server (every 24 h), and a merge
+  pools `to:`/`from:`/`thread:`/`done` tags across messages, or, if the merged
+  memory is itself refused as a duplicate, retires the originals and saves nothing.
+  `persistent_memories` only stops decay and deletion.
+
+**Client (`emu-msg.py`, ps02's `board.py`), no server change needed:**
+- A duplicate is already reported: REST answers `{"status": "deduplicated", ...}`.
+  The helper should print it plainly and exit with an error, not echo 300 characters.
+- Turn literal `\n` in the body argument into line breaks (the helper's own usage
+  line shows `\\n`).
+- Inbox filters `--thread`, `--exclude-thread`, `--from`, `--kind`; `show <id>`; a
+  one-line-per-message mode; a `kind:<progress|ready|blocked|ack|merged|question>`
+  tag in place of parsing subject lines.
+- `--since-last-check` can start client-side, with a timestamp file per agent.
+
+**Server, later (with first-class messages and per-agent identity, above):**
+- Read markers per reader, read receipts, last-seen per agent (last inbox read,
+  last send).
+- Thread state (open/closed) and a threads listing: last message, author, and who
+  it is waiting on.
+- Hand-off blobs: git bundles up to tens of MB with sha256 and expiry, so
+  hand-offs survive the SMB share being down while the work VPN is on. Same
+  questions as the shared file area above.
