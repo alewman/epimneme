@@ -30,6 +30,7 @@ class EventType(str, Enum):
     DEDUP = "dedup"           # duplicate blocked by simhash or semantic dedup
     FORGET = "forget"         # memory marked obsolete
     CONFLICT = "conflict"     # potential conflict surfaced during write
+    HANDOFF = "handoff"       # presigned hand-off URL issued or files listed
 
 
 # Color assignments for each type (used by dashboard)
@@ -42,6 +43,7 @@ EVENT_COLORS = {
     EventType.DEDUP: "#8b949e",      # gray
     EventType.FORGET: "#f85149",     # red
     EventType.CONFLICT: "#d29922",   # yellow/warning
+    EventType.HANDOFF: "#39c5cf",    # teal
 }
 
 

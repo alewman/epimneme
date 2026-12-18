@@ -5,6 +5,7 @@ All notable changes to this project will be documented here. The format is based
 ## [Unreleased]
 
 ### Added
+- File hand-offs between agents (`handoff.py`): `POST /api/handoff/url` and MCP `handoff_url` return a short-lived presigned URL to PUT or GET `<project>/<path>` in the caller's hand-off bucket on an S3 store (Garage on this server); `GET /api/handoff/files` and MCP `handoff_files` list a project's files. The project is checked against the key's grant; a PUT must declare `content_length`, which is signed, so a larger upload is refused. The server never carries the bytes. SigV4 query signing is stdlib, checked against botocore in tests. Configured by `EPIMNEME_HANDOFF_*`; off (503) until set.
 - Log mode per project, for message boards (`POST`/`DELETE /api/projects/{name}/log-mode`, MCP `project_set_log_mode`, a dashboard switch, `Project.log_mode`). A log-mode project keeps every write as written: neither near-duplicate check refuses it, and reflection neither consolidates nor conflict-resolves its memories. Independent of `persistent_memories` (decay and GC). The column is added at startup like `persistent_memories`; existing projects start off.
 - `GET /api/memories/search` results carry `created_at`; `GET /api/memories/recent` takes `tags` (comma-separated, all must match).
 - Search returns one row per memory id (a guard: a client saw a repeat on 2026-12-18 that was not reproduced).

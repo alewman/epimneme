@@ -434,6 +434,16 @@ class BulkEntityItem(BaseModel):
     properties: dict = Field(default_factory=dict)
 
 
+class HandoffUrlRequest(BaseModel):
+    """POST /api/handoff/url"""
+    project: str
+    path: str
+    method: str = "GET"  # PUT or GET
+    content_length: Optional[int] = None  # required for PUT
+    sha256: Optional[str] = None  # recorded and echoed back as a tag
+    expires_in: Optional[int] = None  # seconds, 60-3600 (default 900)
+
+
 class BulkEntityRequest(BaseModel):
     """POST /api/bulk/entities"""
     project: Optional[str] = None

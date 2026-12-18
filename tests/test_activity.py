@@ -31,9 +31,10 @@ class TestEventType:
         assert EventType.WRITE.value == "write"
         assert EventType.RECALL.value == "recall"
         assert EventType.CONFLICT.value == "conflict"
+        assert EventType.HANDOFF.value == "handoff"
 
     def test_total_event_types(self):
-        assert len(EventType) == 8
+        assert len(EventType) == 9
 
 
 # ── ActivityEvent ─────────────────────────────────────────────────────────────

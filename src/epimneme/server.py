@@ -63,8 +63,10 @@ from epimneme.core.models import (
     TrackEntityRequest,
     UpdateKeyRequest,
     UpdateMemoryRequest,
+    HandoffUrlRequest,
 )
 from epimneme.dashboard import D3_SRI, DASHBOARD_HTML
+from epimneme import handoff as handoff_mod
 from epimneme.bulk_import import (
     import_project_files,
     import_chat_directory,
@@ -715,6 +717,67 @@ async def api_create_project(
         log_mode=req.log_mode,
     )
     return project.model_dump()
+
+
+# ── File hand-offs (presigned URLs on the S3 store; see handoff.py) ──────────
+
+
+async def _handoff_url(auth: AuthContext, req: HandoffUrlRequest) -> dict:
+    auth.enforce_project_access(req.project)
+    try:
+        out = handoff_mod.make_url(
+            handoff_mod.get_config(), key_name=auth.name, project=req.project,
+            path=req.path, method=req.method, content_length=req.content_length,
+            sha256=req.sha256, expires_in=req.expires_in,
+        )
+    except handoff_mod.HandoffError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    detail = f"{out['method']} {out['key']}"
+    if req.content_length is not None:
+        detail += f" {req.content_length} bytes"
+    if req.sha256:
+        detail += f" sha256={req.sha256[:12]}…"
+    logger.info(f"Hand-off URL for key '{auth.name}': {detail} in {out['bucket']}")
+    await get_activity_bus().emit(EventType.HANDOFF, f"{out['method']} URL issued to {auth.name}",
+                                  project=req.project, detail=detail)
+    return out
+
+
+async def _handoff_list(auth: AuthContext, project: str, prefix: str, limit: int) -> dict:
+    import asyncio
+    auth.enforce_project_access(project)
+    try:
+        return await asyncio.to_thread(
+            handoff_mod.list_files, handoff_mod.get_config(), key_name=auth.name,
+            project=project, prefix=prefix, limit=limit)
+    except handoff_mod.HandoffError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    except OSError as e:
+        logger.warning(f"Hand-off listing failed: {e}")
+        raise HTTPException(status_code=502, detail="hand-off storage did not answer")
+
+
+@app.post("/api/handoff/url")
+async def api_handoff_url(
+    req: HandoffUrlRequest,
+    auth: AuthContext = Depends(get_auth),
+):
+    """A short-lived URL to PUT or GET ``<project>/<path>`` in the caller's
+    hand-off bucket. A PUT must declare ``content_length`` and send exactly
+    that many bytes. The server never sees the file."""
+    return await _handoff_url(auth, req)
+
+
+@app.get("/api/handoff/files")
+async def api_handoff_files(
+    project: str,
+    prefix: str = "",
+    limit: int = Query(default=200, ge=1, le=1000),
+    auth: AuthContext = Depends(get_auth),
+):
+    """List hand-off files under ``<project>/<prefix>`` in the caller's bucket.
+    Files expire from the store on their own (14 days on this server)."""
+    return await _handoff_list(auth, project, prefix, limit)
 
 
 @app.get("/api/projects/{project_name}/status")
@@ -2001,6 +2064,72 @@ async def project_set_persistent(
         await bus.emit(EventType.SESSION, f"Persistent memories {state} for {project}", project=project)
         return f"Persistent memories {'enabled' if enabled else 'disabled'} for project '{project}'"
     return f"No changes made (project '{project}' may already have that setting)"
+
+
+@mcp.tool()
+async def handoff_url(
+    ctx: Context,
+    project: str,
+    path: str,
+    method: str = "GET",
+    content_length: Optional[int] = None,
+    sha256: Optional[str] = None,
+    expires_in: Optional[int] = None,
+) -> str:
+    """Get a short-lived URL to upload (PUT) or download (GET) a file hand-off.
+
+    Files live in object storage, not in memory: this returns a presigned URL
+    for ``<project>/<path>`` in your key's hand-off bucket. Files expire on
+    their own after about two weeks. Never hand off secrets or keys.
+
+    To share a file: compute its size and sha256, call with method="PUT",
+    content_length=<bytes>, sha256=<hex>, upload with
+    ``curl --fail -T <file> '<url>'``, then post a message carrying the
+    returned ``file:`` tag and ``sha256:`` tag. The receiver calls with
+    method="GET", downloads with ``curl --fail -o <file> '<url>'`` and checks
+    the sha256.
+
+    Args:
+        project: a project your key can access
+        path: relative path inside the project, e.g. "reports/sr032.sql"
+        method: "PUT" or "GET"
+        content_length: exact size in bytes (required for PUT)
+        sha256: lowercase hex digest, echoed back as a tag
+        expires_in: URL lifetime in seconds, 60-3600 (default 900)
+    """
+    auth = await get_mcp_auth(ctx)
+    req = HandoffUrlRequest(project=project, path=path, method=method,
+                            content_length=content_length, sha256=sha256,
+                            expires_in=expires_in)
+    try:
+        out = await _handoff_url(auth, req)
+    except HTTPException as e:
+        return f"Error: {e.detail}"
+    return json.dumps(out, indent=2)
+
+
+@mcp.tool()
+async def handoff_files(
+    ctx: Context,
+    project: str,
+    prefix: str = "",
+    limit: int = 200,
+) -> str:
+    """List hand-off files under ``<project>/<prefix>`` in your key's bucket
+    (path, size, last_modified). Files expire on their own after about two
+    weeks.
+
+    Args:
+        project: a project your key can access
+        prefix: optional relative path prefix, e.g. "reports/"
+        limit: most files to return (1-1000)
+    """
+    auth = await get_mcp_auth(ctx)
+    try:
+        out = await _handoff_list(auth, project, prefix, max(1, min(limit, 1000)))
+    except HTTPException as e:
+        return f"Error: {e.detail}"
+    return json.dumps(out, indent=2)
 
 
 @mcp.tool()
