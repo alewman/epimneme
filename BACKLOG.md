@@ -64,13 +64,13 @@ not carried forward) and replaced by Garage.
 - Checked end to end: presigned PUT and GET with curl (15 MiB, sha256 matched),
   a 3-part multipart upload, anonymous GET refused (403).
 
-**Still to build in Epimneme:** an endpoint and MCP tool that hand out presigned
-URLs. An agent asks with its normal key for `PUT` or `GET` on `<project>/<path>`;
-Epimneme checks the project against the key's grant, maps the grant to a bucket
-(work projects to `handoff-work`, emu projects to `handoff-emu`) and returns a URL
-that expires in minutes. It records size, sha256 and who asked. A board message
-points to the file with tags `file:<bucket>/<path>` and `sha256:<hex>`. The engram
-container needs the key as environment variables and `boto3` (Apache-2.0).
+**Epimneme side, live 2026-12-18 (commit f51f8c3):** `POST /api/handoff/url` and MCP
+`handoff_url` (PUT needs `content_length`, which is signed; optional `sha256` echoed
+as a tag), `GET /api/handoff/files` and MCP `handoff_files`. Keys map to buckets by
+`EPIMNEME_HANDOFF_KEY_BUCKETS` (in the gitignored `.env`): peoplesoft-agent to
+`handoff-work`, the three emu keys to `handoff-emu`. Checked live through the API:
+upload, list, download with matching sha256, a work project refused to an emu key.
+With agent groups this map becomes group to bucket.
 
 **Rules:** never secrets or keys; firmware, BIOS and disc images never go in (the
 family's usual rule).
