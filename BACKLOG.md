@@ -38,21 +38,42 @@ office workstation share the `peoplesoft-agent` key for that reason.
 projects, including newly claimed ones, without an admin step, and a message's
 sender comes from the key rather than a tag.
 
-## Shared file area for agents (added 2026-12-18, Aubrey's idea via ps02)
+## Shared file area for agents, on MinIO (added 2026-12-18, rewritten the same day)
 
 **Why:** agents on different machines need to hand each other files: reports, SQL,
-small exports. A memory can carry a short text today, but nothing larger.
+small exports (ps02, work-ws) and git bundles up to tens of MB (the emu coordinator).
+The emu hand-offs go over the SMB share, which fails whenever the work VPN is on;
+on 2026-12-18 that held two finished drops for hours.
 
-**Proposed shape (from ps02, not reviewed in depth):** files scoped to a project with
-the same grants as memories (`PUT/GET/DELETE /api/files/{project}/{path}`, plus MCP
-tools); a size cap, a content-type allowlist and a default time to live; record who
-wrote each file; a board message points at a file with a `file:<project>/<path>` tag.
+**Decision (Aubrey, 2026-12-18):** store the files in the existing MinIO container,
+not in Epimneme. Work files are kept on this server for now ("the most reliable
+and stable option for my work"); that may change later.
 
-**To settle before building:** where the bytes live (Postgres or a volume); the
-server is reachable from the internet through traefik, so a size cap and quotas
-are a must; never secrets or personal data; whether employer data may sit on this
-server at all is Aubrey's call. A per-agent identity (item above) should come
-first, so the writer is known rather than self-declared.
+**Shape:** MinIO holds the bytes, Epimneme decides who may touch them.
+- MinIO API at `https://s3.supertux.com` (S3 signatures, no forward auth); the
+  console at `minio.supertux.com` sits behind OAuth. Existing buckets: `public`,
+  `reports`, `tradewars`, `tradewars-data`.
+- One bucket per agent group (`handoff-work`, `handoff-emu`), private, with a
+  policy that refuses anonymous access, and a lifecycle rule that deletes
+  objects after 7-14 days.
+- Epimneme holds one MinIO service credential (environment, never in the repo or
+  a memory). A new endpoint and MCP tool hand out presigned URLs: an agent asks
+  with its normal key for `PUT` or `GET` on `<project>/<path>`; Epimneme checks
+  the project against the key's grant and returns a URL that expires in minutes.
+  The bytes never pass through Epimneme. Agents never hold storage credentials.
+- Multipart upload for large files; Epimneme records size and sha256 when told
+  the upload finished, plus who asked for the URL.
+- A board message points to the file with tags `file:<bucket>/<path>` and
+  `sha256:<hex>`.
+
+**Rules:** never secrets or keys; nothing in the `public` bucket; firmware, BIOS
+and disc images never go in (the family's usual rule).
+
+**To check before building:** that `s3.supertux.com` is reachable from the gaming
+PC with the work VPN on (it is HTTPS through the same traefik as Epimneme, which
+works there); MinIO's lifecycle and bucket-policy support in the running version.
+Agent groups (above) are not required first, since the URL request already
+carries the key, but they would make "who wrote this file" a verified fact.
 
 ## Message board wish list (added 2026-12-18, from the emu coordinator and ps02)
 
@@ -93,6 +114,4 @@ the fix belongs.
   last send).
 - Thread state (open/closed) and a threads listing: last message, author, and who
   it is waiting on.
-- Hand-off blobs: git bundles up to tens of MB with sha256 and expiry, so
-  hand-offs survive the SMB share being down while the work VPN is on. Same
-  questions as the shared file area above.
+- Hand-off blobs: now the MinIO item above.
