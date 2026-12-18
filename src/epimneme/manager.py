@@ -287,6 +287,7 @@ class MemoryManager:
         path: Optional[str] = None,
         description: Optional[str] = None,
         persistent_memories: bool = False,
+        log_mode: bool = False,
     ) -> Project:
         if is_reserved_project_name(name):
             raise ReservedProjectName(name)
@@ -295,7 +296,8 @@ class MemoryManager:
             return existing
 
         project = Project(name=name, path=path, description=description,
-                          persistent_memories=persistent_memories)
+                          persistent_memories=persistent_memories,
+                          log_mode=log_mode)
         await self.store.create_project(project)
 
         await self.store.track_entity(
@@ -320,6 +322,15 @@ class MemoryManager:
         When enabled, all memories in the project skip decay and GC.
         """
         return await self.store.set_project_persistent(project_name, enabled)
+
+    async def set_project_log_mode(self, project_name: str, enabled: bool) -> bool:
+        """Turn log mode on or off for a project.
+
+        In log mode every write is stored as written: no near-duplicate
+        refusal at write time, and reflection neither consolidates nor
+        conflict-resolves the project's memories.
+        """
+        return await self.store.set_project_log_mode(project_name, enabled)
 
     async def project_status(self, project_name: str) -> dict:
         project = await self.store.get_project(project_name)
@@ -496,6 +507,11 @@ class MemoryManager:
 
         project_id = await self._resolve_project_id(project_name, create=True)
 
+        # Log-mode projects (message boards) keep every write: "ack" twice is
+        # two messages, not a duplicate. OBSERVED 2026-12-18: board replies on
+        # two boards were refused by the semantic pass and silently lost.
+        log_mode = await self.store.is_log_mode_project(project_id)
+
         # ── Pass 1: SimHash deduplication (fast, O(1) hash compare) ──
         simhash_val = None
         if self.config.dedup_enabled:
@@ -503,7 +519,7 @@ class MemoryManager:
             # An explicit replacement is not a duplicate: a small correction of
             # the superseded memory is exactly what supersedes is for, and the
             # semantic pass below already skips it the same way.
-            dupes = [] if supersedes else await self.store.find_similar_by_simhash(
+            dupes = [] if (supersedes or log_mode) else await self.store.find_similar_by_simhash(
                 simhash_val,
                 project_id=project_id,
                 threshold=self.config.dedup_hamming_threshold,
@@ -541,6 +557,7 @@ class MemoryManager:
             self.config.semantic_dedup_enabled
             and embedding is not None
             and not supersedes  # skip if explicitly replacing a memory
+            and not log_mode
         ):
             sem_dupes = await self.store.find_semantic_duplicates(
                 embedding,

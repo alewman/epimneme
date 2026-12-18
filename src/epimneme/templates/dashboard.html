@@ -267,6 +267,7 @@ ACTIONS['close-modal'] = (d, el) => el.closest('.modal-bg')?.remove();
 ACTIONS['select'] = (d, el) => el.select();
 ACTIONS['tab'] = d => goTab(d.tab, d.query ? {query: d.query} : d.project ? {project: d.project} : {});
 ACTIONS['persistent'] = (d, el) => togglePersistent(d.project, el.checked);
+ACTIONS['log-mode'] = (d, el) => toggleLogMode(d.project, el.checked);
 
 // ── State ──
 let currentTab = 'overview';
@@ -287,6 +288,16 @@ async function togglePersistent(projectName, enabled) {
     await api(`/api/projects/${encodeURIComponent(projectName)}/persistent`, { method });
   } catch(e) {
     alert('Failed to update persistent setting: ' + (e.message || e));
+    goTab('overview');
+  }
+}
+
+async function toggleLogMode(projectName, enabled) {
+  try {
+    const method = enabled ? 'POST' : 'DELETE';
+    await api(`/api/projects/${encodeURIComponent(projectName)}/log-mode`, { method });
+  } catch(e) {
+    alert('Failed to update log mode: ' + (e.message || e));
     goTab('overview');
   }
 }
@@ -357,6 +368,10 @@ async function renderOverview(c) {
           <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--text-dim);cursor:pointer" title="When enabled, memories never fade">
             <input type="checkbox" ${p.persistent_memories ? 'checked' : ''} data-change="persistent" data-project="${esc(p.name)}">
             \u{1F512} Persistent
+          </label>
+          <label style="display:inline-flex;align-items:center;gap:4px;font-size:11px;color:var(--text-dim);cursor:pointer" title="Message board: keep every write, no dedup or merging">
+            <input type="checkbox" ${p.log_mode ? 'checked' : ''} data-change="log-mode" data-project="${esc(p.name)}">
+            Log mode
           </label>
         </div>`).join('') : '<div class="empty">No projects yet</div>'}
     </div>

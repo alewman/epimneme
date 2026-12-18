@@ -80,6 +80,8 @@ def mock_store() -> AsyncMock:
     store.find_similar_by_simhash.return_value = []
     store.find_semantic_duplicates.return_value = []
     store.find_potential_conflicts.return_value = []
+    store.is_log_mode_project.return_value = False
+    store.get_log_mode_project_ids.return_value = set()
     store.search_semantic.return_value = []
     store.search_fulltext.return_value = []
     store.get_memory.return_value = None

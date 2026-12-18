@@ -204,6 +204,11 @@ class ReflectionEngine:
         for project in projects:
             if total_consolidated >= config.max_consolidations_per_run:
                 break
+            # A log-mode project (a message board) keeps each memory as
+            # written: merging messages pools their to:/from:/thread:/done
+            # tags into one memory and retires the originals.
+            if project.log_mode:
+                continue
 
             clusters = await store.find_similar_clusters(
                 project_id=project.id,
@@ -340,6 +345,9 @@ class ReflectionEngine:
 
         # Get recent facts and decisions that might contradict older ones
         conflict_kinds = [MemoryKind.FACT, MemoryKind.DECISION]
+        # Pairs never cross projects (find_conflicting_pairs), so skipping a
+        # pair whose newer half is in a log-mode project skips the project.
+        log_mode_ids = await store.get_log_mode_project_ids()
 
         for kind in conflict_kinds:
             pairs = await store.find_conflicting_pairs(
@@ -350,6 +358,8 @@ class ReflectionEngine:
             )
 
             for newer, older, sim in pairs:
+                if newer.project_id and newer.project_id in log_mode_ids:
+                    continue
                 # Check that the newer one has equal or better signals
                 if newer.confidence >= older.confidence:
                     await store.mark_obsolete(older.id)

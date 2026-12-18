@@ -61,7 +61,7 @@ deepseek-pc) and `work-board` (ps02, work-ws). Their pain points, sorted by wher
 the fix belongs.
 
 **Server, needed now:**
-- **Log mode per project** (both boards asked for it). Skip the near-duplicate and
+- DONE 2026-12-18 (see CHANGELOG). **Log mode per project** (both boards asked for it). Skip the near-duplicate and
   similar-meaning checks at save time, the nightly merging and the nightly
   retiring of contradicted facts. OBSERVED in the code: short replies are refused
   as duplicates; reflection is on in the live server (every 24 h), and a merge
@@ -79,7 +79,7 @@ the fix belongs.
   tag in place of parsing subject lines.
 - `--since-last-check` can start client-side, with a timestamp file per agent.
 
-**Server, small (reported by the coordinator, 2026-12-18):**
+**Server, small (reported by the coordinator, 2026-12-18): DONE 2026-12-18** (the id repeat got a guard, not a cause).
 - `/api/memories/search` results have no `created_at` (OBSERVED in server.py; the
   `recent` endpoint has it). Add it.
 - The same id can come back twice in one search result (OBSERVED by the

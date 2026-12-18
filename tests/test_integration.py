@@ -148,6 +148,36 @@ class TestProjectsCRUD:
     async def test_get_nonexistent(self, store: PostgresStore):
         assert await store.get_project("nope") is None
 
+    async def test_log_mode_round_trip(self, store: PostgresStore):
+        board = await store.create_project(Project(name="board", log_mode=True))
+        plain = await store.create_project(Project(name="plain"))
+
+        assert (await store.get_project("board")).log_mode is True
+        assert (await store.get_project("plain")).log_mode is False
+        assert await store.is_log_mode_project(board.id) is True
+        assert await store.is_log_mode_project(plain.id) is False
+        assert await store.is_log_mode_project(None) is False
+        assert await store.get_log_mode_project_ids() == {board.id}
+
+        assert await store.set_project_log_mode("plain", True) is True
+        assert await store.set_project_log_mode("board", False) is True
+        assert await store.set_project_log_mode("nope", True) is False
+        assert await store.get_log_mode_project_ids() == {plain.id}
+
+    async def test_recent_memories_filter_by_tags(self, store: PostgresStore):
+        proj = await store.create_project(Project(name="board"))
+        for tags in (["msg", "to:a"], ["msg", "to:b"], ["fact"]):
+            await store.store_memory(Memory(kind=MemoryKind.OBSERVATION, content=str(tags),
+                                            project_id=proj.id, tags=tags))
+
+        to_a = await store.get_recent_memories(project_id=proj.id, tags=["msg", "to:a"])
+        msgs = await store.get_recent_memories(project_id=proj.id, tags=["msg"])
+        every = await store.get_recent_memories(project_id=proj.id)
+
+        assert [m.tags for m in to_a] == [["msg", "to:a"]]
+        assert len(msgs) == 2
+        assert len(every) == 3
+
 
 # ── Sessions ─────────────────────────────────────────────────────────────────
 

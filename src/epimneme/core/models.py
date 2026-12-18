@@ -63,6 +63,10 @@ class Project(BaseModel):
     path: Optional[str] = None
     description: Optional[str] = None
     persistent_memories: bool = False  # When True, memories skip decay and GC
+    # Log mode, for message boards: every write is kept as written. Skips the
+    # near-duplicate checks at write time and reflection's consolidation and
+    # conflict resolution. Independent of persistent_memories (decay and GC).
+    log_mode: bool = False
     created_at: datetime = Field(default_factory=_utcnow)
     updated_at: datetime = Field(default_factory=_utcnow)
 
@@ -366,6 +370,7 @@ class CreateProjectRequest(BaseModel):
     description: Optional[str] = None
     path: Optional[str] = None
     persistent_memories: bool = False
+    log_mode: bool = False
 
 
 class TrackEntityRequest(BaseModel):

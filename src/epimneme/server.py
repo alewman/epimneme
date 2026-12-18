@@ -603,9 +603,17 @@ async def api_recall(
             skip=skip_stages, update_access=update_access,
         )
 
+    # has_more is judged before the id guard so a dropped repeat never hides
+    # a further page.
+    has_more = len(results) == (limit + offset)
+    # Guard: one row per memory id. The fusion keys results by id, so a
+    # repeat should be impossible; OBSERVED by a client on 2026-12-18 but not
+    # reproduced here (cause unknown), so it is dropped rather than trusted.
+    _seen: set[str] = set()
+    results = [r for r in results
+               if not (r.memory.id in _seen or _seen.add(r.memory.id))]
     page = results[offset : offset + limit]
     # total is a lower bound — true total requires a separate count query
-    has_more = len(results) == (limit + offset)
     response = {
         "count": len(page),
         "total": len(results),
@@ -627,6 +635,7 @@ async def api_recall(
                 "pinned": r.memory.pinned,
                 "confidence": r.memory.confidence,
                 "session_ordinal": r.memory.session_ordinal,
+                "created_at": r.memory.created_at.isoformat() if r.memory.created_at else None,
             }
             for r in page
         ],
@@ -703,6 +712,7 @@ async def api_create_project(
     project = await mgr.create_project(
         name=req.name, path=req.path, description=req.description,
         persistent_memories=req.persistent_memories,
+        log_mode=req.log_mode,
     )
     return project.model_dump()
 
@@ -757,6 +767,40 @@ async def api_unset_project_persistent(
         bus = get_activity_bus()
         await bus.emit(EventType.SESSION, f"Persistent memories disabled for {project_name}", project=project_name)
     return {"project": project_name, "persistent_memories": False}
+
+
+async def _set_log_mode(project_name: str, enabled: bool, auth: AuthContext):
+    auth.enforce_project_access(project_name)
+    mgr = get_manager()
+    existing = await mgr.get_project(project_name)
+    if not existing:
+        return JSONResponse(status_code=404, content={"error": f"Project '{project_name}' not found"})
+    ok = await mgr.set_project_log_mode(project_name, enabled)
+    if ok:
+        bus = get_activity_bus()
+        state = "enabled" if enabled else "disabled"
+        await bus.emit(EventType.SESSION, f"Log mode {state} for {project_name}", project=project_name)
+    return {"project": project_name, "log_mode": enabled}
+
+
+@app.post("/api/projects/{project_name}/log-mode")
+async def api_set_project_log_mode(
+    project_name: str,
+    auth: AuthContext = Depends(get_auth),
+):
+    """Turn log mode on: every write is kept (no near-duplicate refusal) and
+    reflection neither consolidates nor conflict-resolves the project.
+    For message boards."""
+    return await _set_log_mode(project_name, True, auth)
+
+
+@app.delete("/api/projects/{project_name}/log-mode")
+async def api_unset_project_log_mode(
+    project_name: str,
+    auth: AuthContext = Depends(get_auth),
+):
+    """Turn log mode off: duplicates are refused and reflection resumes."""
+    return await _set_log_mode(project_name, False, auth)
 
 
 # ── REST API: Entities ───────────────────────────────────────────────────────
@@ -1087,6 +1131,7 @@ async def api_recent_memories(
         project: filter by project name
         kind:    filter by memory kind
         since:   ISO timestamp — only memories created after this
+        tags:    comma-separated; only memories carrying every one of them
     """
     mgr = get_manager()
     params = request.query_params
@@ -1095,6 +1140,7 @@ async def api_recent_memories(
     project = params.get("project") or None
     kind = params.get("kind") or None
     since = params.get("since") or None
+    tag_list = [t.strip() for t in params.get("tags", "").split(",") if t.strip()] or None
 
     # Resolve project name → id
     project_id = None
@@ -1112,6 +1158,7 @@ async def api_recent_memories(
         since=since,
         limit=limit,
         offset=offset,
+        tags=tag_list,
     )
 
     # The per-row scope check needs project *names* — `can_access_project`
@@ -1954,6 +2001,37 @@ async def project_set_persistent(
         await bus.emit(EventType.SESSION, f"Persistent memories {state} for {project}", project=project)
         return f"Persistent memories {'enabled' if enabled else 'disabled'} for project '{project}'"
     return f"No changes made (project '{project}' may already have that setting)"
+
+
+@mcp.tool()
+async def project_set_log_mode(
+    ctx: Context,
+    project: str,
+    enabled: bool = True,
+) -> str:
+    """Turn log mode on or off for a project (for message boards).
+
+    In log mode every write is kept as written: near-duplicates are not
+    refused, and the nightly reflection neither merges similar memories nor
+    retires older facts contradicted by newer ones. Decay and garbage
+    collection are separate: see project_set_persistent.
+
+    Args:
+        project: Project name
+        enabled: True for log mode, False for normal dedup and reflection
+    """
+    await _mcp_enforce_project(ctx, project)
+    mgr = get_manager()
+    existing = await mgr.get_project(project)
+    if not existing:
+        return f"Error: project '{project}' not found"
+    ok = await mgr.set_project_log_mode(project, enabled)
+    if ok:
+        bus = get_activity_bus()
+        state = "enabled" if enabled else "disabled"
+        await bus.emit(EventType.SESSION, f"Log mode {state} for {project}", project=project)
+        return f"Log mode {state} for project '{project}'"
+    return f"No changes made to project '{project}'"
 
 
 @mcp.tool()

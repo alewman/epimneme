@@ -204,6 +204,7 @@ class PostgresStore:
             for col_name, col_type in [
                 ("persistent_memories", "BOOLEAN DEFAULT FALSE"),
                 ("owner_id", "TEXT"),
+                ("log_mode", "BOOLEAN DEFAULT FALSE"),
             ]:
                 if not _IDENT_RE.match(col_name) or not _TYPE_RE.match(col_type):
                     raise ValueError(f"Invalid column definition: {col_name} {col_type}")
@@ -414,12 +415,13 @@ class PostgresStore:
         async with self.pool.connection() as conn:
             await conn.execute(
                 """INSERT INTO projects (id, owner_id, name, path, description,
-                                         persistent_memories, created_at, updated_at)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                                         persistent_memories, log_mode,
+                                         created_at, updated_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)
                    ON CONFLICT (owner_id, name) DO NOTHING""",
                 (project.id, project.owner_id, project.name, project.path,
                  project.description, project.persistent_memories,
-                 project.created_at, project.updated_at),
+                 project.log_mode, project.created_at, project.updated_at),
             )
             await conn.commit()
             cur = await conn.execute(
@@ -521,6 +523,40 @@ class PostgresStore:
             )
             await conn.commit()
             return cur.rowcount > 0
+
+    async def set_project_log_mode(
+        self, project_name: str, enabled: bool, owner_id: Optional[str] = None
+    ) -> bool:
+        """Turn log mode on or off for one owner's project."""
+        owner_id = owner_id or current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """UPDATE projects SET log_mode = %s, updated_at = NOW()
+                   WHERE owner_id = %s AND name = %s""",
+                (enabled, owner_id, project_name),
+            )
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def is_log_mode_project(self, project_id: Optional[str]) -> bool:
+        """True if the project with this id is in log mode."""
+        if not project_id:
+            return False
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT log_mode FROM projects WHERE id = %s", (project_id,)
+            )
+            row = await cur.fetchone()
+        return bool(row and row.get("log_mode"))
+
+    async def get_log_mode_project_ids(self) -> set[str]:
+        """Return the ids of every project in log mode, in every owner."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM projects WHERE log_mode = TRUE"
+            )
+            rows = await cur.fetchall()
+        return {r["id"] for r in rows}
 
     async def ensure_global_project(self, owner_id: Optional[str] = None) -> str:
         """Return the id of an owner's ``__global__`` project, creating it.
@@ -1797,6 +1833,7 @@ class PostgresStore:
         since: Optional[str] = None,
         limit: int = 100,
         offset: int = 0,
+        tags: Optional[list[str]] = None,
     ) -> list[Memory]:
         """Get recent memories newest-first, with optional filters.
 
@@ -1804,6 +1841,7 @@ class PostgresStore:
             project_id: filter by project
             kind: filter by memory kind
             since: ISO timestamp — only return memories created after this
+            tags: only memories carrying every one of these tags
             limit: max rows
             offset: pagination offset
         """
@@ -1818,6 +1856,9 @@ class PostgresStore:
         if since:
             conditions.append("created_at > %s")
             params.append(since)
+        if tags:
+            conditions.append("tags @> %s::jsonb")
+            params.append(json.dumps(tags))
         where = " AND ".join(conditions)
         params.extend([limit, offset])
         async with self.pool.connection() as conn:
@@ -2438,6 +2479,7 @@ class PostgresStore:
             path=row.get("path"),
             description=row.get("description"),
             persistent_memories=row.get("persistent_memories", False),
+            log_mode=bool(row.get("log_mode") or False),
             created_at=row["created_at"],
             updated_at=row["updated_at"],
         )
