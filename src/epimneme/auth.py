@@ -48,6 +48,10 @@ class AuthContext:
     # so two owners can both hold a project called "peoplesoft" without either
     # being able to name, list, or read the other's.
     owner_id: str = DEFAULT_OWNER_ID
+    # Key group, if any: its projects are already merged into ``projects``,
+    # and a project this key claims goes to the group, not the key.
+    group_id: Optional[str] = None
+    group_name: Optional[str] = None
 
     def can_access_project(self, project_name: Optional[str]) -> bool:
         """Check if this auth context can access a given project.
@@ -177,6 +181,8 @@ async def _resolve_bearer_token(token: str) -> Optional[AuthContext]:
         source="api_key",
         api_key_id=key_info["id"],
         owner_id=key_info.get("owner_id") or DEFAULT_OWNER_ID,
+        group_id=key_info.get("group_id"),
+        group_name=key_info.get("group_name"),
     )
 
 

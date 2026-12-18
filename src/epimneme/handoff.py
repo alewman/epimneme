@@ -17,7 +17,8 @@ Settings (all EPIMNEME_HANDOFF_*):
   INTERNAL_URL      base the server uses for its own calls (default PUBLIC_URL)
   REGION            S3 region the store expects (default us-east-1)
   ACCESS_KEY_ID / SECRET_ACCESS_KEY   the store key (read/write, not owner)
-  KEY_BUCKETS       JSON object: Epimneme key name -> bucket
+  KEY_BUCKETS       JSON object: Epimneme key name or key-group name -> bucket
+                    (a key's own entry wins over its group's)
   MAX_BYTES         largest PUT (default 512 MiB)
 """
 
@@ -169,8 +170,8 @@ def object_key(project: str, path: str) -> str:
     return f"{project}/{check_path(path)}"
 
 
-def bucket_for(cfg: HandoffConfig, key_name: str) -> str:
-    bucket = cfg.key_buckets.get(key_name)
+def bucket_for(cfg: HandoffConfig, key_name: str, group_name: Optional[str] = None) -> str:
+    bucket = cfg.key_buckets.get(key_name) or (cfg.key_buckets.get(group_name) if group_name else None)
     if not bucket:
         raise HandoffError(f"key '{key_name}' has no hand-off bucket", status=403)
     return bucket
@@ -191,6 +192,7 @@ def make_url(
     project: str,
     path: str,
     method: str,
+    group_name: Optional[str] = None,
     content_length: Optional[int] = None,
     sha256: Optional[str] = None,
     expires_in: Optional[int] = None,
@@ -205,7 +207,7 @@ def make_url(
     method = method.upper()
     if method not in ("PUT", "GET"):
         raise HandoffError("method must be PUT or GET")
-    bucket = bucket_for(cfg, key_name)
+    bucket = bucket_for(cfg, key_name, group_name)
     key = object_key(project, path)
     expires = _clamp_expires(expires_in)
     headers: dict[str, str] = {}
@@ -242,11 +244,12 @@ def make_url(
 
 
 def list_files(cfg: HandoffConfig, *, key_name: str, project: str, prefix: str = "",
-               limit: int = 1000, timeout: float = 15.0) -> dict:
+               limit: int = 1000, timeout: float = 15.0,
+               group_name: Optional[str] = None) -> dict:
     """List objects under ``<project>/<prefix>`` in the caller's bucket."""
     if not cfg.enabled:
         raise HandoffError("hand-off storage is not configured on this server", status=503)
-    bucket = bucket_for(cfg, key_name)
+    bucket = bucket_for(cfg, key_name, group_name)
     if prefix:
         check_path(prefix.rstrip("/"))
     if not project or "/" in project:

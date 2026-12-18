@@ -494,6 +494,7 @@ class MemoryManager:
         related_to: Optional[list[str]] = None,
         session_id: Optional[str] = None,
         _precomputed_embedding: Optional[list[float]] = None,
+        written_by: Optional[str] = None,
     ) -> RememberResult | str:
         """Store a new memory with dedup check, embedding, and graph links.
 
@@ -638,6 +639,7 @@ class MemoryManager:
             supersedes=supersedes,
             tags=tags or [],
             simhash=simhash_val,
+            written_by=written_by,
         )
 
         await self.store.store_memory(memory, embedding=embedding)

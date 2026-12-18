@@ -186,6 +186,7 @@ class PostgresStore:
                 ("access_count", "INTEGER DEFAULT 0"),
                 ("last_accessed", "TIMESTAMPTZ"),
                 ("pinned", "BOOLEAN DEFAULT FALSE"),
+                ("written_by", "TEXT"),
             ]:
                 if not _IDENT_RE.match(col_name) or not _TYPE_RE.match(col_type):
                     raise ValueError(f"Invalid column definition: {col_name} {col_type}")
@@ -313,9 +314,23 @@ class PostgresStore:
                 )
             """)
 
+            # ── Key groups: one grant shared by several keys ──
+            # A key in a group reaches the group's projects plus its own;
+            # a project claimed by any member is added to the group.
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS key_groups (
+                    id          TEXT PRIMARY KEY,
+                    name        TEXT NOT NULL UNIQUE,
+                    owner_id    TEXT,
+                    projects    TEXT[] NOT NULL DEFAULT '{}',
+                    created_at  TIMESTAMPTZ DEFAULT NOW()
+                )
+            """)
+
             # ── Add columns for existing api_keys table (idempotent) ──
             for col_name, col_type in [
                 ("owner_id", "TEXT"),
+                ("group_id", "TEXT"),
             ]:
                 if not _IDENT_RE.match(col_name) or not _TYPE_RE.match(col_type):
                     raise ValueError(f"Invalid column definition: {col_name} {col_type}")
@@ -731,10 +746,10 @@ class PostgresStore:
                     confidence, supersedes, obsolete, tags, embedding,
                     version, version_of, simhash,
                     storage_strength, retrieval_strength, access_count, last_accessed,
-                    pinned,
+                    pinned, written_by,
                     created_at, updated_at)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
-                           %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                           %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (memory.id, memory.project_id, memory.session_id,
                  memory.kind.value, memory.content, memory.subject,
                  memory.confidence, memory.supersedes, memory.obsolete,
@@ -742,7 +757,7 @@ class PostgresStore:
                  memory.version, memory.version_of, memory.simhash,
                  memory.storage_strength, memory.retrieval_strength,
                  memory.access_count, memory.last_accessed,
-                 memory.pinned,
+                 memory.pinned, memory.written_by,
                  memory.created_at, memory.updated_at),
             )
             await conn.commit()
@@ -1712,28 +1727,42 @@ class PostgresStore:
                    WHERE key_hash = %s
                      AND revoked_at IS NULL
                      AND (expires_at IS NULL OR expires_at > NOW())
-                   RETURNING id, name, role, projects, owner_id""",
+                   RETURNING id, name, role, projects, owner_id, group_id""",
                 (key_hash,),
             )
             row = await cur.fetchone()
             await conn.commit()
+            group = None
+            if row and row.get("group_id"):
+                cur = await conn.execute(
+                    "SELECT id, name, projects FROM key_groups WHERE id = %s",
+                    (row["group_id"],),
+                )
+                group = await cur.fetchone()
 
         if not row:
             return None
 
+        projects = list(row["projects"] or [])
+        if group:
+            # Union: the group's grant, then anything granted to the key alone.
+            projects = list(group["projects"] or []) + [
+                p for p in projects if p not in set(group["projects"] or [])]
         return {
             "id": row["id"],
             "name": row["name"],
             "role": row["role"],
-            "projects": row["projects"],
+            "projects": projects,
             "owner_id": row.get("owner_id") or DEFAULT_OWNER_ID,
+            "group_id": group["id"] if group else None,
+            "group_name": group["name"] if group else None,
         }
 
     async def list_api_keys(self, owner_id: Optional[str] = None) -> list[dict]:
         """List the served owner's API keys, or ``ALL_OWNERS`` for every one."""
         owner_id = owner_id or current_owner()
         async with self.pool.connection() as conn:
-            sql = """SELECT id, key_prefix, name, role, projects, owner_id,
+            sql = """SELECT id, key_prefix, name, role, projects, owner_id, group_id,
                             created_at, expires_at, revoked_at, last_used
                      FROM api_keys"""
             if owner_id == ALL_OWNERS:
@@ -1781,6 +1810,65 @@ class PostgresStore:
         return await self.create_api_key(
             name=name, role=role, projects=projects, owner_id=owner_id
         )
+
+    # ── Key groups ───────────────────────────────────────────────────────
+
+    async def create_key_group(self, name: str, projects: list[str],
+                               owner_id: Optional[str] = None) -> dict:
+        import uuid
+        gid = str(uuid.uuid4())
+        owner_id = owner_id or current_owner()
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "INSERT INTO key_groups (id, name, owner_id, projects) VALUES (%s, %s, %s, %s)",
+                (gid, name, owner_id, list(dict.fromkeys(projects))),
+            )
+            await conn.commit()
+        return {"id": gid, "name": name, "projects": list(dict.fromkeys(projects))}
+
+    async def list_key_groups(self) -> list[dict]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """SELECT g.id, g.name, cardinality(g.projects) AS project_count,
+                          COALESCE(array_agg(k.name ORDER BY k.name)
+                                   FILTER (WHERE k.name IS NOT NULL), '{}') AS members
+                   FROM key_groups g
+                   LEFT JOIN api_keys k ON k.group_id = g.id AND k.revoked_at IS NULL
+                   GROUP BY g.id ORDER BY g.name"""
+            )
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def set_api_key_group(self, key_name: str, group_name: Optional[str]) -> bool:
+        """Put a key in a group (or take it out with None)."""
+        async with self.pool.connection() as conn:
+            if group_name is None:
+                cur = await conn.execute(
+                    "UPDATE api_keys SET group_id = NULL WHERE name = %s", (key_name,))
+            else:
+                cur = await conn.execute(
+                    """UPDATE api_keys SET group_id = (SELECT id FROM key_groups WHERE name = %s)
+                       WHERE name = %s AND EXISTS (SELECT 1 FROM key_groups WHERE name = %s)""",
+                    (group_name, key_name, group_name))
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def add_project_to_group(self, group_id: str, project_name: str) -> None:
+        async with self.pool.connection() as conn:
+            await conn.execute(
+                "UPDATE key_groups SET projects = array_append(projects, %s) "
+                "WHERE id = %s AND NOT (%s = ANY(projects))",
+                (project_name, group_id, project_name),
+            )
+            await conn.commit()
+
+    async def group_members(self, group_id: str) -> list[dict]:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """SELECT name, last_used FROM api_keys
+                   WHERE group_id = %s AND revoked_at IS NULL ORDER BY name""",
+                (group_id,),
+            )
+            return [dict(r) for r in await cur.fetchall()]
 
     async def add_project_to_api_key(self, key_id: str, project_name: str) -> None:
         async with self.pool.connection() as conn:
@@ -2516,6 +2604,7 @@ class PostgresStore:
             confidence=row.get("confidence", 1.0),
             supersedes=row.get("supersedes"),
             obsolete=row.get("obsolete", False),
+            written_by=row.get("written_by"),
             tags=tags,
             version=row.get("version", 1),
             version_of=row.get("version_of"),

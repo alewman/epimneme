@@ -55,7 +55,7 @@ logger = logging.getLogger(__name__)
 # ── Format version ───────────────────────────────────────────────────────────
 # Bump this when TABLE_COLUMNS or TABLE_ORDER change.  Then add an upgrade
 # function in _UPGRADE_CHAIN so old backups can be migrated forward.
-CURRENT_FORMAT_VERSION = 3
+CURRENT_FORMAT_VERSION = 4
 
 # Tables in FK-safe insertion order
 TABLE_ORDER = [
@@ -88,6 +88,8 @@ TABLE_COLUMNS: dict[str, list[str]] = {
         "storage_strength", "retrieval_strength", "access_count", "last_accessed",
         # pinning
         "pinned",
+        # provenance: the key that wrote the row (format 4)
+        "written_by",
     ],
     "entities": [
         "id", "name", "kind", "project_id", "properties", "created_at",
@@ -167,11 +169,31 @@ def _upgrade_v2_to_v3(archive: dict) -> dict:
     return archive
 
 
+def _upgrade_v3_to_v4(archive: dict) -> dict:
+    """Upgrade a format_version=3 archive to version 4.
+
+    Version 3 → 4: memories gained ``written_by`` (the key that wrote the
+    row). Older rows have no record of it, so it is None: unknown.
+    """
+    for row in archive.get("tables", {}).get("memories", []):
+        row.setdefault("written_by", None)
+
+    archive["format_version"] = 4
+    archive.setdefault("metadata", {})
+    archive["metadata"].setdefault("upgrades_applied", [])
+    archive["metadata"]["upgrades_applied"].append(
+        {"from": 3, "to": 4, "note": "Added written_by to memories"}
+    )
+    logger.info("Backup upgrade: v3 → v4 (memories gained written_by)")
+    return archive
+
+
 # Registry: source_version → upgrade function.  Each function takes and returns
 # the archive dict, bumping format_version from N to N+1.
 _UPGRADE_CHAIN: dict[int, Callable[[dict], dict]] = {
     1: _upgrade_v1_to_v2,
     2: _upgrade_v2_to_v3,
+    3: _upgrade_v3_to_v4,
 }
 
 
@@ -538,7 +560,7 @@ _RESTORE_SQL: dict[str, str] = {
             created_at, updated_at,
             version, version_of, simhash,
             storage_strength, retrieval_strength, access_count, last_accessed,
-            pinned
+            pinned, written_by
         ) VALUES (
             %(id)s, %(project_id)s, %(session_id)s, %(kind)s, %(content)s, %(subject)s,
             %(confidence)s, %(supersedes)s, %(obsolete)s, %(tags)s::jsonb,
@@ -546,7 +568,7 @@ _RESTORE_SQL: dict[str, str] = {
             %(created_at)s, %(updated_at)s,
             %(version)s, %(version_of)s, %(simhash)s,
             %(storage_strength)s, %(retrieval_strength)s, %(access_count)s, %(last_accessed)s,
-            %(pinned)s
+            %(pinned)s, %(written_by)s
         ) ON CONFLICT (id) DO UPDATE SET
             content=EXCLUDED.content, subject=EXCLUDED.subject,
             confidence=EXCLUDED.confidence, obsolete=EXCLUDED.obsolete,

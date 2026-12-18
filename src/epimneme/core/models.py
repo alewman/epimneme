@@ -100,6 +100,10 @@ class Memory(BaseModel):
     supersedes: Optional[str] = None
     obsolete: bool = False
     pinned: bool = False  # Pinned memories always appear in session context and skip GC
+    # Name of the API key (or OAuth user) that wrote this row, set by the
+    # server, never by the client. NULL on rows written before 2026-12 and on
+    # internal writes (reflection consolidation): unknown, not guessed.
+    written_by: Optional[str] = None
     tags: list[str] = Field(default_factory=list)
     # Versioning
     version: int = 1
@@ -432,6 +436,18 @@ class BulkEntityItem(BaseModel):
     name: str
     kind: str
     properties: dict = Field(default_factory=dict)
+
+
+class CreateKeyGroupRequest(BaseModel):
+    """POST /api/admin/groups"""
+    name: str
+    projects: list[str] = Field(default_factory=list)
+    copy_from_key: Optional[str] = None
+
+
+class SetKeyGroupRequest(BaseModel):
+    """PUT /api/admin/keys/{name}/group"""
+    group: Optional[str] = None
 
 
 class HandoffUrlRequest(BaseModel):

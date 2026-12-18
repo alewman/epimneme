@@ -1,7 +1,14 @@
 <!-- SPDX-License-Identifier: MIT -->
 # Design: agent groups (one identity per machine, one shared grant)
 
-Status: PROPOSAL, 2026-12-18. Not built. For Aubrey's review before any code.
+Status: BUILT 2026-12-18 (code only; not deployed, no groups defined yet). Decisions
+taken as recommended, per Aubrey's "go with your recommendation": union, written_by
+visible to project readers, members see each other's last use, names `work`,
+`emu-agents`, `work-ws`. Provisional: any can change.
+
+Known limits of the build: an edited memory (`PUT /api/memories/{id}`, a new version)
+does not carry `written_by`; reflection's consolidated memories have none (internal
+writes); `mkkey.py` has no `--group` (use `PUT /api/admin/keys/{name}/group`).
 Backlog: "Agent collaboration: more flexible sharing between keys".
 
 ## The problem

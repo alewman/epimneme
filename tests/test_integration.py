@@ -102,7 +102,8 @@ async def _clean_tables(store: PostgresStore):
     async with store.pool.connection() as conn:
         await conn.execute("""
             TRUNCATE memory_entities, memory_access, relationships,
-                     memories, sessions, entities, projects, api_keys
+                     memories, sessions, entities, projects, api_keys,
+                     key_groups
             CASCADE
         """)
         await conn.commit()
@@ -532,6 +533,63 @@ class TestSimHashDedup:
 
 
 # ── API Keys ─────────────────────────────────────────────────────────────────
+
+
+class TestKeyGroups:
+    async def test_group_grant_is_shared_and_claims_go_to_the_group(self, store: PostgresStore):
+        await store.create_key_group("work", ["delta-it", "sr032"])
+        raw_a = await store.create_api_key(name="ps02", role="agent", projects=["ps02-only"])
+        raw_b = await store.create_api_key(name="work-ws", role="agent", projects=[])
+        assert await store.set_api_key_group("ps02", "work")
+        assert await store.set_api_key_group("work-ws", "work")
+
+        a = await store.validate_api_key(raw_a)
+        b = await store.validate_api_key(raw_b)
+        assert a["group_name"] == b["group_name"] == "work"
+        assert set(a["projects"]) == {"delta-it", "sr032", "ps02-only"}   # union
+        assert set(b["projects"]) == {"delta-it", "sr032"}
+
+        await store.add_project_to_group(a["group_id"], "sr099")
+        await store.add_project_to_group(a["group_id"], "sr099")           # idempotent
+        b = await store.validate_api_key(raw_b)
+        assert b["projects"].count("sr099") == 1
+
+        groups = {g["name"]: g for g in await store.list_key_groups()}
+        assert groups["work"]["members"] == ["ps02", "work-ws"]
+        assert groups["work"]["project_count"] == 3
+        members = await store.group_members(a["group_id"])
+        assert [m["name"] for m in members] == ["ps02", "work-ws"]
+
+    async def test_revoked_member_is_refused_and_others_keep_working(self, store: PostgresStore):
+        await store.create_key_group("emu-agents", ["emu"])
+        raw_a = await store.create_api_key(name="gaming-pc", role="agent", projects=[])
+        raw_b = await store.create_api_key(name="deepseek", role="agent", projects=[])
+        await store.set_api_key_group("gaming-pc", "emu-agents")
+        await store.set_api_key_group("deepseek", "emu-agents")
+        await store.revoke_api_key("deepseek")
+        assert await store.validate_api_key(raw_b) is None
+        assert "emu" in (await store.validate_api_key(raw_a))["projects"]
+
+    async def test_key_outside_any_group_is_unchanged(self, store: PostgresStore):
+        raw = await store.create_api_key(name="solo", role="agent", projects=["p"])
+        info = await store.validate_api_key(raw)
+        assert info["projects"] == ["p"]
+        assert info["group_id"] is None
+
+    async def test_leave_group_and_unknown_group(self, store: PostgresStore):
+        await store.create_key_group("g", ["x"])
+        raw = await store.create_api_key(name="k", role="agent", projects=[])
+        assert await store.set_api_key_group("k", "nope") is False
+        assert await store.set_api_key_group("k", "g") is True
+        assert await store.set_api_key_group("k", None) is True
+        assert (await store.validate_api_key(raw))["projects"] == []
+
+    async def test_written_by_round_trip(self, store: PostgresStore):
+        mem = await store.store_memory(Memory(kind=MemoryKind.FACT, content="by ps02",
+                                              written_by="ps02"))
+        old = await store.store_memory(Memory(kind=MemoryKind.FACT, content="unknown writer"))
+        assert (await store.get_memory(mem.id)).written_by == "ps02"
+        assert (await store.get_memory(old.id)).written_by is None
 
 
 class TestAPIKeys:

@@ -64,6 +64,8 @@ from epimneme.core.models import (
     UpdateKeyRequest,
     UpdateMemoryRequest,
     HandoffUrlRequest,
+    CreateKeyGroupRequest,
+    SetKeyGroupRequest,
 )
 from epimneme.dashboard import D3_SRI, DASHBOARD_HTML
 from epimneme import handoff as handoff_mod
@@ -228,10 +230,15 @@ async def _try_claim_project(auth: AuthContext, project: Optional[str]) -> None:
             f"'{auth.name}' authenticated without an API key, so it has no "
             f"grant list to claim '{project}' into"
         )
-    await mgr.store.add_project_to_api_key(auth.api_key_id, project)
+    if auth.group_id:
+        # The whole group gets it, so members never drift apart.
+        await mgr.store.add_project_to_group(auth.group_id, project)
+    else:
+        await mgr.store.add_project_to_api_key(auth.api_key_id, project)
     auth.projects.append(project)
     logger.info(
         f"Key '{auth.name}' claimed project '{project}' in owner {auth.owner_id}"
+        + (f" for group '{auth.group_name}'" if auth.group_name else "")
     )
 
 
@@ -454,6 +461,7 @@ async def api_remember(
             return JSONResponse(status_code=404, content={"error": str(exc)})
     mgr = get_manager()
     result = await mgr.remember(
+        written_by=auth.name,
         content=req.content,
         kind=req.kind,
         project_name=req.project,
@@ -637,6 +645,7 @@ async def api_recall(
                 "pinned": r.memory.pinned,
                 "confidence": r.memory.confidence,
                 "session_ordinal": r.memory.session_ordinal,
+                "written_by": r.memory.written_by,
                 "created_at": r.memory.created_at.isoformat() if r.memory.created_at else None,
             }
             for r in page
@@ -726,7 +735,8 @@ async def _handoff_url(auth: AuthContext, req: HandoffUrlRequest) -> dict:
     auth.enforce_project_access(req.project)
     try:
         out = handoff_mod.make_url(
-            handoff_mod.get_config(), key_name=auth.name, project=req.project,
+            handoff_mod.get_config(), key_name=auth.name, group_name=auth.group_name,
+            project=req.project,
             path=req.path, method=req.method, content_length=req.content_length,
             sha256=req.sha256, expires_in=req.expires_in,
         )
@@ -749,7 +759,7 @@ async def _handoff_list(auth: AuthContext, project: str, prefix: str, limit: int
     try:
         return await asyncio.to_thread(
             handoff_mod.list_files, handoff_mod.get_config(), key_name=auth.name,
-            project=project, prefix=prefix, limit=limit)
+            project=project, prefix=prefix, limit=limit, group_name=auth.group_name)
     except handoff_mod.HandoffError as e:
         raise HTTPException(status_code=e.status, detail=str(e))
     except OSError as e:
@@ -1049,6 +1059,7 @@ async def api_bulk_remember(
     results = []
     for item, precomputed in zip(req.memories, embeddings):
         result = await mgr.remember(
+            written_by=auth.name,
             content=item.content,
             kind=item.kind,
             project_name=req.project,
@@ -1156,6 +1167,7 @@ async def api_bulk_import(
     for chunk in chunks:
         try:
             await mgr.remember(
+                written_by=auth.name,
                 content=chunk.content,
                 kind=chunk.kind,
                 project_name=req.project,
@@ -1247,6 +1259,7 @@ async def api_recent_memories(
                 "version": m.version,
                 "version_of": m.version_of,
                 "created_at": m.created_at.isoformat() if m.created_at else None,
+                "written_by": m.written_by,
             }
             for m in memories
             if auth.can_access_project(_project_names.get(m.project_id) if m.project_id else None)
@@ -1322,6 +1335,69 @@ async def api_update_key(
             status_code=404, content={"error": "Key not found or revoked"}
         )
     return result
+
+
+# ── Key groups ───────────────────────────────────────────────────────────────
+
+
+@app.post("/api/admin/groups")
+async def api_create_group(
+    req: CreateKeyGroupRequest,
+    auth: AuthContext = Depends(require_admin),
+):
+    """Create a key group. ``projects`` lists its grant; ``copy_from_key``
+    starts it from that key's current list instead (for moving a shared key's
+    grant into a group)."""
+    mgr = get_manager()
+    projects = list(req.projects or [])
+    if req.copy_from_key:
+        keys = {k["name"]: k for k in await mgr.store.list_api_keys()}
+        src = keys.get(req.copy_from_key)
+        if not src:
+            return JSONResponse(status_code=404, content={"error": f"key '{req.copy_from_key}' not found"})
+        projects = list(src.get("projects") or []) + projects
+    if any(p == "*" for p in projects):
+        return JSONResponse(status_code=400, content={"error": "a group cannot hold the '*' wildcard"})
+    try:
+        return await mgr.store.create_key_group(req.name, projects)
+    except Exception as e:  # unique name
+        return JSONResponse(status_code=409, content={"error": f"could not create group: {e}"})
+
+
+@app.get("/api/admin/groups")
+async def api_list_groups(auth: AuthContext = Depends(require_admin)):
+    return {"groups": await get_manager().store.list_key_groups()}
+
+
+@app.put("/api/admin/keys/{name}/group")
+async def api_set_key_group(
+    name: str,
+    req: SetKeyGroupRequest,
+    auth: AuthContext = Depends(require_admin),
+):
+    """Put a key in a group (``{"group": "work"}``) or take it out
+    (``{"group": null}``). The key keeps its own list; the group's is added."""
+    ok = await get_manager().store.set_api_key_group(name, req.group)
+    if not ok:
+        return JSONResponse(status_code=404, content={"error": "key or group not found"})
+    return {"key": name, "group": req.group}
+
+
+@app.get("/api/groups/mine")
+async def api_my_group(auth: AuthContext = Depends(get_auth)):
+    """The caller's group and when each member key was last used.
+    Members only: a key sees its own group and nothing else."""
+    if not auth.group_id:
+        return {"group": None, "members": []}
+    members = await get_manager().store.group_members(auth.group_id)
+    return {
+        "group": auth.group_name,
+        "members": [
+            {"name": m["name"],
+             "last_used": m["last_used"].isoformat() if m.get("last_used") else None}
+            for m in members
+        ],
+    }
 
 
 @app.delete("/api/admin/keys/{name}")
@@ -1778,6 +1854,7 @@ async def remember(
     entity_list = _split_list(related_to, "related_to")
 
     result = await mgr.remember(
+        written_by=auth.name,
         content=content,
         kind=kind,
         project_name=project,
@@ -2189,7 +2266,7 @@ async def bulk_import(
     """
     import os
 
-    await _mcp_enforce_project(ctx, project)
+    auth = await _mcp_enforce_project(ctx, project)
     directory = os.path.abspath(directory)
     if not os.path.isdir(directory):
         return f"Error: not a directory: {directory}"
@@ -2211,6 +2288,7 @@ async def bulk_import(
     for chunk in chunks:
         try:
             await mgr.remember(
+                written_by=auth.name,
                 content=chunk.content,
                 kind=chunk.kind,
                 project_name=project,
