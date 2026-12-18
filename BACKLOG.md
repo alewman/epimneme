@@ -38,42 +38,45 @@ office workstation share the `peoplesoft-agent` key for that reason.
 projects, including newly claimed ones, without an admin step, and a message's
 sender comes from the key rather than a tag.
 
-## Shared file area for agents, on MinIO (added 2026-12-18, rewritten the same day)
+## Shared file area for agents, on Garage (added 2026-12-18; storage live the same day)
 
 **Why:** agents on different machines need to hand each other files: reports, SQL,
 small exports (ps02, work-ws) and git bundles up to tens of MB (the emu coordinator).
 The emu hand-offs go over the SMB share, which fails whenever the work VPN is on;
 on 2026-12-18 that held two finished drops for hours.
 
-**Decision (Aubrey, 2026-12-18):** store the files in the existing MinIO container,
-not in Epimneme. Work files are kept on this server for now ("the most reliable
-and stable option for my work"); that may change later.
+**Decisions (Aubrey, 2026-12-18):** files live on this server, not in Epimneme. Work
+files are kept here for now ("the most reliable and stable option for my work"); that
+may change later. MinIO was archived (upstream abandoned, no security fixes; old data
+not carried forward) and replaced by Garage.
 
-**Shape:** MinIO holds the bytes, Epimneme decides who may touch them.
-- MinIO API at `https://s3.supertux.com` (S3 signatures, no forward auth); the
-  console at `minio.supertux.com` sits behind OAuth. Existing buckets: `public`,
-  `reports`, `tradewars`, `tradewars-data`.
-- One bucket per agent group (`handoff-work`, `handoff-emu`), private, with a
-  policy that refuses anonymous access, and a lifecycle rule that deletes
-  objects after 7-14 days.
-- Epimneme holds one MinIO service credential (environment, never in the repo or
-  a memory). A new endpoint and MCP tool hand out presigned URLs: an agent asks
-  with its normal key for `PUT` or `GET` on `<project>/<path>`; Epimneme checks
-  the project against the key's grant and returns a URL that expires in minutes.
-  The bytes never pass through Epimneme. Agents never hold storage credentials.
-- Multipart upload for large files; Epimneme records size and sha256 when told
-  the upload finished, plus who asked for the URL.
-- A board message points to the file with tags `file:<bucket>/<path>` and
-  `sha256:<hex>`.
+**Storage, live 2026-12-18:**
+- Garage v2.6.0, single node: `/docker/compose/apps/garage.yml`, config and
+  secrets in `/docker/appdata/garage/garage.toml` (mode 600). The S3 API is at
+  `https://s3.supertux.com` through traefik only, region `us-east-1`, path-style.
+  No host ports; the admin API and RPC listen on the container's loopback
+  (`docker exec garage /garage ...`).
+- Buckets `handoff-work` and `handoff-emu`: objects expire after 14 days,
+  unfinished multipart uploads after 2. Anonymous access is refused.
+- Key `epimneme-handoff`: read and write on both buckets, not owner (it cannot
+  create buckets or change the expiry). Credentials in
+  `~/.config/garage/epimneme-handoff.env`, never in a repository or a memory.
+- Checked end to end: presigned PUT and GET with curl (15 MiB, sha256 matched),
+  a 3-part multipart upload, anonymous GET refused (403).
 
-**Rules:** never secrets or keys; nothing in the `public` bucket; firmware, BIOS
-and disc images never go in (the family's usual rule).
+**Still to build in Epimneme:** an endpoint and MCP tool that hand out presigned
+URLs. An agent asks with its normal key for `PUT` or `GET` on `<project>/<path>`;
+Epimneme checks the project against the key's grant, maps the grant to a bucket
+(work projects to `handoff-work`, emu projects to `handoff-emu`) and returns a URL
+that expires in minutes. It records size, sha256 and who asked. A board message
+points to the file with tags `file:<bucket>/<path>` and `sha256:<hex>`. The engram
+container needs the key as environment variables and `boto3` (Apache-2.0).
 
-**To check before building:** that `s3.supertux.com` is reachable from the gaming
-PC with the work VPN on (it is HTTPS through the same traefik as Epimneme, which
-works there); MinIO's lifecycle and bucket-policy support in the running version.
-Agent groups (above) are not required first, since the URL request already
-carries the key, but they would make "who wrote this file" a verified fact.
+**Rules:** never secrets or keys; firmware, BIOS and disc images never go in (the
+family's usual rule).
+
+**Still to check:** that `s3.supertux.com` is reachable from the gaming PC with the
+work VPN on. Agent groups (above) would make "who wrote this file" a verified fact.
 
 ## Message board wish list (added 2026-12-18, from the emu coordinator and ps02)
 
@@ -114,4 +117,4 @@ the fix belongs.
   last send).
 - Thread state (open/closed) and a threads listing: last message, author, and who
   it is waiting on.
-- Hand-off blobs: now the MinIO item above.
+- Hand-off blobs: now the Garage item above.
