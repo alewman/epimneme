@@ -506,6 +506,7 @@ async def api_update_memory(
         subject=req.subject,
         tags=req.tags,
         confidence=req.confidence,
+        written_by=auth.name,
     )
     if not new_version:
         return JSONResponse(status_code=404, content={"error": "Memory not found"})
@@ -731,8 +732,16 @@ async def api_create_project(
 # ── File hand-offs (presigned URLs on the S3 store; see handoff.py) ──────────
 
 
+async def _require_existing_project(project: str) -> None:
+    # Files outlive projects (14-day expiry): signing for a name that no
+    # longer exists would let whoever claims it next read the old files.
+    if not await get_manager().get_project(project):
+        raise HTTPException(status_code=404, detail=f"project '{project}' not found")
+
+
 async def _handoff_url(auth: AuthContext, req: HandoffUrlRequest) -> dict:
     auth.enforce_project_access(req.project)
+    await _require_existing_project(req.project)
     try:
         out = handoff_mod.make_url(
             handoff_mod.get_config(), key_name=auth.name, group_name=auth.group_name,
@@ -756,6 +765,7 @@ async def _handoff_url(auth: AuthContext, req: HandoffUrlRequest) -> dict:
 async def _handoff_list(auth: AuthContext, project: str, prefix: str, limit: int) -> dict:
     import asyncio
     auth.enforce_project_access(project)
+    await _require_existing_project(project)
     try:
         return await asyncio.to_thread(
             handoff_mod.list_files, handoff_mod.get_config(), key_name=auth.name,
@@ -1360,8 +1370,9 @@ async def api_create_group(
         return JSONResponse(status_code=400, content={"error": "a group cannot hold the '*' wildcard"})
     try:
         return await mgr.store.create_key_group(req.name, projects)
-    except Exception as e:  # unique name
-        return JSONResponse(status_code=409, content={"error": f"could not create group: {e}"})
+    except Exception:  # unique name; never echo database text
+        logger.exception(f"creating key group '{req.name}' failed")
+        return JSONResponse(status_code=409, content={"error": f"could not create group '{req.name}' (name taken?)"})
 
 
 @app.get("/api/admin/groups")
@@ -1657,9 +1668,18 @@ async def api_activity(
     project = params.get("project") or None
     limit = min(int(params.get("limit", "200")), 500)
 
+    if project:
+        auth.enforce_project_access(project)
     bus = get_activity_bus()
     events = await bus.get_events(since=since, types=types, project=project, limit=limit)
     stats = await bus.get_stats()
+    # A scoped key sees only events from projects in its grant; events with
+    # no project (system-wide) are for admins. Before 2026-12-18 any key read
+    # every project's events, including memory previews (review finding).
+    if not (auth.role == "admin" or "*" in auth.projects):
+        events = [e for e in events
+                  if e.get("project") and auth.can_access_project(e["project"])]
+        stats = None
 
     return {
         "events": events,

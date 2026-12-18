@@ -118,3 +118,29 @@ the fix belongs.
 - Thread state (open/closed) and a threads listing: last message, author, and who
   it is waiting on.
 - Hand-off blobs: now the Garage item above.
+
+## Review follow-ups (independent review of log mode, hand-offs and groups, 2026-12-18)
+
+Fixed the same day: `/api/activity` showed every project's events to any key
+(now limited to the key's grant; system events and stats are for admins); edits
+record `written_by`; hand-off paths use `fullmatch`; hand-off URLs require the
+project to exist; the group-create 409 no longer echoes database text. Checked
+live and not exploitable: an unsigned `x-amz-copy-source` on a presigned PUT
+(Garage answers 400).
+
+Open, minor while the server has one owner (OBSERVED: 1 owner, 2026-12-18):
+- Hand-off object keys carry no owner id; two owners with a same-named project
+  in one bucket would share files. Put the owner id in the key before a second
+  owner exists.
+- Group endpoints match key and group names globally: `set_api_key_group`,
+  `list_key_groups` and `validate_api_key` do not check owner.
+- MCP read tools (`recall`, `project_status`, `entity_explore`,
+  `project_set_log_mode`) claim a nonexistent project through
+  `_mcp_enforce_project`; REST reads only enforce. A read can squat a name (for
+  the whole group now). Make MCP reads enforce-only.
+- `_try_claim_project` checks then grants without a lock: two keys racing for a
+  new name can both get it.
+- Hand-off listing has no continuation token and no per-bucket quota;
+  `Content-Type` is unsigned (an uploaded HTML file is served from the S3 host).
+- One `KEY_BUCKETS` map serves key and group names; a key named like a group
+  inherits its bucket.

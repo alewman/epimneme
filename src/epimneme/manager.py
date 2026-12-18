@@ -695,8 +695,10 @@ class MemoryManager:
         subject: Optional[str] = None,
         tags: Optional[list[str]] = None,
         confidence: Optional[float] = None,
+        written_by: Optional[str] = None,
     ) -> Optional[Memory]:
-        """Update a memory, creating a new version (history preserved)."""
+        """Update a memory, creating a new version (history preserved).
+        ``written_by`` is the editor: the new version records who changed it."""
         simhash_val = compute_simhash(content) if self.config.dedup_enabled else None
         embedding = await self._embed(content)
 
@@ -708,6 +710,7 @@ class MemoryManager:
             confidence=confidence,
             embedding=embedding,
             simhash=simhash_val,
+            written_by=written_by,
         )
 
     async def get_memory_versions(self, memory_id: str) -> list[Memory]:

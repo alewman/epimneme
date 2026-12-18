@@ -92,7 +92,7 @@ def test_put_signs_content_length():
 
 
 @pytest.mark.parametrize("path", [
-    "", "/abs", "a//b", "a/../b", "./a", "a/", "sp ace", "semi;colon", "x" * 513, "ü.txt",
+    "", "a.txt\n", "/abs", "a//b", "a/../b", "./a", "a/", "sp ace", "semi;colon", "x" * 513, "ü.txt",
 ])
 def test_bad_paths_refused(path):
     with pytest.raises(HandoffError):
@@ -164,7 +164,9 @@ def test_list_parses_store_answer():
 
 
 @pytest.fixture
-def handoff_cfg():
+def handoff_cfg(mock_store):
+    from epimneme.core.models import Project
+    mock_store.get_project.side_effect = lambda name: Project(name=name) if name != "gone" else None
     with patch("epimneme.handoff._config", CFG):
         yield CFG
 
@@ -201,3 +203,13 @@ class TestHandoffEndpoints:
         assert ok.status_code == 200
         assert denied.status_code == 403
         assert listing.status_code == 403
+
+
+class TestHandoffNeedsAProject:
+    @pytest.mark.asyncio
+    async def test_unknown_project_is_404(self, async_client, handoff_cfg):
+        url = await async_client.post("/api/handoff/url", json={
+            "project": "gone", "path": "a.txt", "method": "GET"})
+        files = await async_client.get("/api/handoff/files", params={"project": "gone"})
+        assert url.status_code == 404
+        assert files.status_code == 404

@@ -853,6 +853,7 @@ class PostgresStore:
         confidence: Optional[float] = None,
         embedding: Optional[list[float]] = None,
         simhash: Optional[int] = None,
+        written_by: Optional[str] = None,
     ) -> Optional[Memory]:
         """Create a new version of a memory (old version is preserved).
 
@@ -876,6 +877,7 @@ class PostgresStore:
             version=new_version,
             version_of=root_id,
             simhash=simhash,
+            written_by=written_by,
             storage_strength=original.storage_strength,
             retrieval_strength=original.retrieval_strength,
             access_count=original.access_count,
@@ -894,9 +896,9 @@ class PostgresStore:
                     confidence, supersedes, obsolete, tags, embedding,
                     version, version_of, simhash,
                     storage_strength, retrieval_strength, access_count, last_accessed,
-                    created_at, updated_at)
+                    written_by, created_at, updated_at)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
-                           %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                           %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (new_memory.id, new_memory.project_id, new_memory.session_id,
                  new_memory.kind.value, new_memory.content, new_memory.subject,
                  new_memory.confidence, new_memory.supersedes, new_memory.obsolete,
@@ -904,7 +906,7 @@ class PostgresStore:
                  new_memory.version, new_memory.version_of, new_memory.simhash,
                  new_memory.storage_strength, new_memory.retrieval_strength,
                  new_memory.access_count, new_memory.last_accessed,
-                 new_memory.created_at, new_memory.updated_at),
+                 new_memory.written_by, new_memory.created_at, new_memory.updated_at),
             )
             await conn.execute(
                 """INSERT INTO memory_entities (memory_id, entity_id, relation)

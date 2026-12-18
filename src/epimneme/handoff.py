@@ -155,7 +155,7 @@ def check_path(path: str) -> str:
     """Validate a caller's path inside its project; return it unchanged."""
     if not path or len(path) > 512:
         raise HandoffError("path must be 1-512 characters")
-    if not _PATH_RE.match(path):
+    if not _PATH_RE.fullmatch(path):
         raise HandoffError("path may use only letters, digits, '.', '_', '-' and '/'")
     if path.startswith("/") or path.endswith("/") or "//" in path:
         raise HandoffError("path must be relative, with no empty segments")
