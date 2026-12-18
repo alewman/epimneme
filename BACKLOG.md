@@ -37,3 +37,19 @@ office workstation share the `peoplesoft-agent` key for that reason.
 **Done when:** two machines with separate, separately revocable keys see the same
 projects, including newly claimed ones, without an admin step, and a message's
 sender comes from the key rather than a tag.
+
+## Shared file area for agents (added 2026-12-18, Aubrey's idea via ps02)
+
+**Why:** agents on different machines need to hand each other files: reports, SQL,
+small exports. A memory can carry a short text today, but nothing larger.
+
+**Proposed shape (from ps02, not reviewed in depth):** files scoped to a project with
+the same grants as memories (`PUT/GET/DELETE /api/files/{project}/{path}`, plus MCP
+tools); a size cap, a content-type allowlist and a default time to live; record who
+wrote each file; a board message points at a file with a `file:<project>/<path>` tag.
+
+**To settle before building:** where the bytes live (Postgres or a volume); the
+server is reachable from the internet through traefik, so a size cap and quotas
+are a must; never secrets or personal data; whether employer data may sit on this
+server at all is Aubrey's call. A per-agent identity (item above) should come
+first, so the writer is known rather than self-declared.
