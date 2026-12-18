@@ -79,6 +79,15 @@ the fix belongs.
   tag in place of parsing subject lines.
 - `--since-last-check` can start client-side, with a timestamp file per agent.
 
+**Server, small (reported by the coordinator, 2026-12-18):**
+- `/api/memories/search` results have no `created_at` (OBSERVED in server.py; the
+  `recent` endpoint has it). Add it.
+- The same id can come back twice in one search result (OBSERVED by the
+  coordinator, not reproduced here; cause unknown). Find out where the duplicate
+  enters and dedup by id before paging.
+- `/api/memories/recent` (newest first, `project`, `since`, `created_at`) suits an
+  inbox better than ranked search, but has no `tags` filter. Add one.
+
 **Server, later (with first-class messages and per-agent identity, above):**
 - Read markers per reader, read receipts, last-seen per agent (last inbox read,
   last send).
