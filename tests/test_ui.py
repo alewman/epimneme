@@ -331,8 +331,23 @@ class TestAdminRoutes:
         resp = await async_client.get("/api/admin/handoff/buckets")
         assert resp.status_code == 200
         assert resp.json() == {"enabled": True, "buckets": [
-            {"name": "handoff-emu", "holders": ["emu-agents"]},
+            {"name": "handoff-emu", "holders": ["deepseek-pc"]},
             {"name": "handoff-solo", "holders": ["solo-key"]}]}
+
+    @pytest.mark.asyncio
+    async def test_bucket_comes_by_group_id_not_by_name(self, async_client, cfg, mock_store):
+        # A key of this owner named like another owner's group must not bring
+        # that group's bucket in: buckets resolve per key, as on agent routes.
+        cfg.key_buckets["work"] = "handoff-work"
+        mock_store.list_api_keys.return_value = [{"name": "work", "group_id": None, "revoked_at": None}]
+        mock_store.list_key_groups.return_value = []
+        resp = await async_client.get("/api/admin/handoff/buckets")
+        # "work" maps as a key name here, so its bucket is its own (key entry wins, like bucket_for);
+        # a group named "work" of someone else is never consulted.
+        assert resp.json()["buckets"] == [{"name": "handoff-work", "holders": ["work"]}]
+        mock_store.list_api_keys.return_value = [{"name": "k", "group_id": "other-owners-gid", "revoked_at": None}]
+        resp = await async_client.get("/api/admin/handoff/buckets")
+        assert resp.json()["buckets"] == []
 
     @pytest.mark.asyncio
     async def test_buckets_when_storage_is_off(self, async_client):
@@ -548,3 +563,15 @@ class TestKnowledgePages:
         resp = await async_client.get("/ui/static/vendor/d3.min.js")
         assert resp.status_code == 200
         assert "javascript" in resp.headers["content-type"]
+
+
+class TestEntityNamesWithSlash:
+    """File entities are named by path; their routes take the whole name."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("suffix", ["explore", "memories"])
+    async def test_route_matches_a_name_with_slashes(self, async_client, suffix):
+        from epimneme.server import app
+        names = [r.path for r in app.routes if getattr(r, "path", "").endswith("/" + suffix)
+                 and r.path.startswith("/api/entities/")]
+        assert names == ["/api/entities/{entity_name:path}/" + suffix]

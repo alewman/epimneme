@@ -181,9 +181,6 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   (`by_project`, memories not obsolete, matched by project name) and groups from the new
   `GET /api/admin/group-grants`; a non-admin sees the list and switches without them. There is
   no "last write" per project on the server, so the page shows when the project was created.
-- **Keys: cycling a key drops it from its group** (server: `cycle_api_key` deletes the row and
-  makes a new one, OBSERVED 2026-12-18). The page puts a grouped key back in its group straight
-  after; the server should keep `group_id` itself.
 - **Agents & groups: no "runs on" column and no group grant editing.** Nothing on the server
   records which machine a key is on, and there is no route to change or delete a group's
   project list or delete a group.

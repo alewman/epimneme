@@ -135,7 +135,7 @@ main:focus { outline: none; }
 .btn:disabled { cursor: default; color: var(--ink3); border-color: var(--line); }
 .btn.pri { background: var(--acc-solid); border-color: var(--acc-solid); color: var(--on-acc); font-weight: 600; }
 .btn.danger { color: var(--bad); }
-.btn[aria-pressed=true], a.btn[aria-current] { background: var(--acc-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
+.btn[aria-pressed=true], .btn[aria-checked=true], a.btn[aria-current] { background: var(--acc-soft); border-color: var(--accent); color: var(--accent); font-weight: 600; }
 .in { font: inherit; min-height: 30px; padding: 0 10px; border-radius: 6px; border: 1px solid var(--line2);
   background: var(--surf); color: var(--ink); }
 textarea.in { padding: 8px 10px; resize: vertical; width: 100%; line-height: 1.45; }

@@ -55,6 +55,10 @@ class EpHandoffs extends EpPage {
   }
 
   willUpdate() {
+    if ((this.query.project || '') !== this._projectKey) {
+      this._projectKey = this.query.project || '';
+      this._link = null;                 // a link belongs to the project it was made in
+    }
     if (this.buckets.state !== 'ok') return;
     const bucket = this._bucket;
     const known = this.buckets.data.buckets.some((b) => b.name === bucket);

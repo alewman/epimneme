@@ -82,7 +82,8 @@ class EpGraph extends EpPage {
     });
   }
 
-  updated() {
+  updated(changed) {
+    super.updated(changed);
     const el = this.querySelector('.graph-canvas');
     const d = this.graph.state === 'ok' ? this.graph.data : null;
     if (el && d && d.nodes.length && (!this._drawn || this._drawn.data !== d || this._drawn.el !== el || this._drawn.size !== (this.query.size || ''))) {

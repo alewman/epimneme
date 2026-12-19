@@ -84,7 +84,8 @@ export function resourceView(res, ok, { label } = {}) {
  * dataTable({
  *   label: 'Results',                       // accessible name
  *   columns: [{label: 'Memory', cls: 'c-wide', cell: (row) => html`...`}, ...],
- *   rows, key: (row) => row.id,
+ *   rows,                                   // rows are reused by position, not by key: a control
+ *                                           // in a cell sets data-sync-value (EpPage re-syncs it)
  *   rowHeader: 0,                           // index of the column that names the row (a <th scope=row>)
  *   selected: (row) => bool,                // optional highlight
  *   empty: 'Nothing matches.',
@@ -115,7 +116,7 @@ export function drawer({ id, title, actions = nothing, body, onClose }) {
   const onKey = (e) => { if (e.key === 'Escape') { e.stopPropagation(); onClose(); } };
   return html`<aside class="card drawer" aria-labelledby=${id} @keydown=${onKey}>
     <div class="card-head">
-      <h2 id=${id}>${title}</h2>
+      <h2 id=${id} tabindex="-1">${title}</h2>
       <span class="row tight">${actions}<button class="btn" type="button" data-drawer-close @click=${onClose}>Close</button></span>
     </div>
     <div class="card-pad">${body}</div>

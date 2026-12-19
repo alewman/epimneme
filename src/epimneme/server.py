@@ -367,19 +367,22 @@ async def api_ui_group_grants(auth: AuthContext = Depends(require_admin)):
 
 
 async def _ui_owner_buckets() -> dict[str, list[str]]:
-    """Hand-off buckets the served owner's keys and groups map to:
-    ``{bucket: [key or group name, ...]}``. A bucket named only by another
-    owner's key or group is left out."""
+    """Hand-off buckets the served owner's live keys reach: ``{bucket: [key
+    name, ...]}``. Each key resolves exactly as on its own hand-off routes
+    (``bucket_for``: its own entry, else its group's), with the group found
+    by the key's group_id, never by matching names, so a key or group of
+    another owner that shares a name cannot bring its bucket in."""
     cfg = handoff_mod.get_config()
     store = get_manager().store
     keys = [k for k in await store.list_api_keys() if not k.get("revoked_at")]
-    group_ids = {k.get("group_id") for k in keys if k.get("group_id")}
-    groups = {g["name"] for g in await store.list_key_groups() if g.get("id") in group_ids}
-    mine = {k["name"] for k in keys} | groups
+    group_name = {g["id"]: g["name"] for g in await store.list_key_groups()}
     out: dict[str, list[str]] = {}
-    for holder, bucket in sorted(cfg.key_buckets.items()):
-        if holder in mine:
-            out.setdefault(bucket, []).append(holder)
+    for k in sorted(keys, key=lambda k: k["name"]):
+        try:
+            bucket = handoff_mod.bucket_for(cfg, k["name"], group_name.get(k.get("group_id")))
+        except handoff_mod.HandoffError:
+            continue
+        out.setdefault(bucket, []).append(k["name"])
     return out
 
 
@@ -457,7 +460,7 @@ async def api_ui_handoff_url(req: _UIHandoffLinkRequest, auth: AuthContext = Dep
 # ── UI v2: knowledge ─────────────────────────────────────────────────────────
 
 
-@app.get("/api/entities/{entity_name}/memories")
+@app.get("/api/entities/{entity_name:path}/memories")
 async def api_entity_memories(
     entity_name: str,
     project: Optional[str] = None,
@@ -1093,7 +1096,7 @@ async def api_relate_entities(
     return {"message": result}
 
 
-@app.get("/api/entities/{entity_name}/explore")
+@app.get("/api/entities/{entity_name:path}/explore")
 async def api_explore_entity(
     entity_name: str,
     depth: int = Query(default=2, ge=1, le=5),

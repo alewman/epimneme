@@ -45,6 +45,34 @@ export class EpPage extends LitElement {
   every(ms, fn) {
     this._timers.push(setInterval(() => { if (!document.hidden) fn(); }, ms));
   }
+
+  updated(changed) {
+    super.updated(changed);
+    // Lit reuses table rows and form controls by position, and a control the
+    // person changed keeps its own value. A control that must show the server's
+    // value carries data-sync-value; put it back after every render.
+    for (const el of this.querySelectorAll('[data-sync-value]')) {
+      if (el.value !== el.dataset.syncValue) el.value = el.dataset.syncValue;
+    }
+    this._drawerFocus();
+  }
+
+  /** Focus a drawer's heading when it opens or shows another item, and give
+   *  focus back to where it was when the drawer closes. */
+  _drawerFocus() {
+    const h = this.querySelector('aside.drawer h2');
+    const aside = h && h.closest('aside');
+    const ident = h ? `${h.id}|${h.textContent}` : '';
+    if (ident === (this._drawerIdent || '')) return;
+    if (h) {
+      if (!this._drawerIdent) this._returnFocus = document.activeElement;
+      if (!aside.contains(document.activeElement)) h.focus();
+    } else if (this._returnFocus && this._returnFocus.isConnected) {
+      this._returnFocus.focus();
+      this._returnFocus = null;
+    }
+    this._drawerIdent = ident;
+  }
 }
 
 /**

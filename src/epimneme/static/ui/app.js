@@ -124,6 +124,7 @@ class EpApp extends LitElement {
 
   _onKey(e) {
     if (e.metaKey || e.ctrlKey || e.altKey || typing(e.target)) return;
+    if (document.querySelector('dialog[open]')) return;   // a confirm stays tied to its page
     if (e.key === '/') {
       const box = this.querySelector('#jump');
       if (box) { e.preventDefault(); box.focus(); }

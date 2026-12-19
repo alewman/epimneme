@@ -117,6 +117,19 @@ class EpKeys extends EpPage {
     }
   }
 
+  updated(changed) {
+    super.updated(changed);
+    // Unsaved edits belong to the key they were made on: Lit reuses the
+    // drawer's form, so when another key opens, put its own values back.
+    const f = this.querySelector('form[data-form-for]');
+    const name = f ? f.dataset.formFor : null;
+    if (f && name !== this._formFor) {
+      f.elements.role.value = f.dataset.role;
+      f.elements.projects.value = f.dataset.projects;
+    }
+    this._formFor = name;
+  }
+
   _drawer(d) {
     const name = this.query.key;
     if (!name) return nothing;
@@ -142,7 +155,8 @@ class EpKeys extends EpPage {
         <dt>Last used</dt><dd>${k.last_used ? fullTime(k.last_used) : 'never'}</dd>
         ${k.revoked_at ? html`<dt>Revoked</dt><dd>${fullTime(k.revoked_at)}</dd>` : nothing}
       </dl>
-      ${live ? html`<form class="col" @submit=${(e) => this._save(e, k)}>
+      ${live ? html`<form class="col" @submit=${(e) => this._save(e, k)} data-form-for=${k.name}
+        data-role=${k.role} data-projects=${(k.projects || []).filter((p) => p !== '*').join(', ')}>
         <h3 class="lbl">Role and projects</h3>
         <label for="kd-role" class="lbl">Role</label>
         <select id="kd-role" name="role" class="in">

@@ -108,14 +108,8 @@ export async function cycleKey(k, groupName = null) {
   if (!ok) return false;
   try {
     const r = await api(`/api/admin/keys/${encodeURIComponent(k.name)}/cycle`, { method: 'POST' });
-    let note = '';
-    if (groupName) {
-      try {
-        await api(`/api/admin/keys/${encodeURIComponent(k.name)}/group`, { method: 'PUT', body: { group: groupName } });
-      } catch (e) {
-        note = ` It could not be put back in group ${groupName} (${e.message}): do that from Agents & groups.`;
-      }
-    }
+    // The server keeps the key's group across a cycle (cycle_api_key).
+    const note = groupName ? ` It stays in group ${groupName}.` : '';
     await secretDialog({ title: `New secret for ${k.name}`,
       body: `Copy it now: it is not stored here and will not be shown again.${note}` }, r.key);
     return true;
@@ -173,7 +167,8 @@ export function groupPicker(k, groups, after, { id } = {}) {
     if (await setGroup(k, next)) after();
     else e.target.value = cur;
   };
-  return html`<select class="in" id=${id || `grp-${k.name}`} aria-label=${`Group of ${k.name}`} @change=${change}>
+  return html`<select class="in" id=${id || `grp-${k.name}`} aria-label=${`Group of ${k.name}`} @change=${change}
+    data-sync-value=${cur}>
     <option value="" ?selected=${!cur}>no group</option>
     ${groups.map((g) => html`<option value=${g.name} ?selected=${g.name === cur}>${g.name}</option>`)}
   </select>`;
