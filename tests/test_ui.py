@@ -17,7 +17,7 @@ from epimneme.ui import UI_DIR
 
 REPO = Path(__file__).resolve().parent.parent
 PAGES = ("overview", "boards", "memories", "projects", "keys", "agents", "handoffs", "owners",
-         "activity", "backups", "diagnostics", "waiting")
+         "activity", "backups", "diagnostics", "waiting", "sessions", "entities", "reflection", "graph")
 
 
 class TestShell:
@@ -446,3 +446,106 @@ class TestGroupGrantsStore:
         assert got.get("ui-grp-a") == ["emu", "saturn"]
         assert got.get("ui-grp-b") == []
         assert "ui-grp-other" not in got
+
+
+class TestKnowledgePages:
+    """Sessions, Entities, Reflection, Graph: d3 vendoring and the one route added."""
+
+    @staticmethod
+    def _as_agent(projects):
+        from epimneme.auth import AuthContext, get_auth
+        from epimneme.server import app
+
+        async def _agent():
+            return AuthContext(name="deepseek-pc", role="agent", projects=projects, source="api_key")
+
+        app.dependency_overrides[get_auth] = _agent
+
+    @staticmethod
+    def _memories(mock_store, by_id):
+        mock_store.get_memories_for_entity = AsyncMock(return_value=list(by_id))
+        mock_store.get_memory = AsyncMock(side_effect=lambda mid: by_id.get(mid))
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("page", ["sessions", "entities", "reflection", "graph"])
+    async def test_page_paths_serve_the_shell(self, async_client, page):
+        resp = await async_client.get(f"/ui/{page}?id=x")
+        assert resp.status_code == 200
+        assert "<ep-app>" in resp.text
+
+    @pytest.mark.asyncio
+    async def test_entity_memories_for_admin(self, async_client, mock_store):
+        from epimneme.core.models import Memory, Project
+
+        emu = Project(name="emu")
+        mock_store.get_project.return_value = emu
+        a = Memory(content="alpha", subject="a", kind="fact", project_id=emu.id)
+        b = Memory(content="beta", kind="decision", project_id="elsewhere")
+        self._memories(mock_store, {a.id: a, b.id: b, "gone": None})
+        resp = await async_client.get("/api/entities/pytest/memories", params={"project": "emu"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [m["id"] for m in data["memories"]] == [a.id, b.id]
+        assert data["memories"][0]["subject"] == "a" and data["memories"][1]["kind"] == "decision"
+        assert data["hidden"] == 0
+        args = mock_store.get_memories_for_entity.call_args
+        assert args.args == ("pytest",) and args.kwargs["project_id"] == emu.id
+
+    @pytest.mark.asyncio
+    async def test_scoped_key_sees_only_its_projects_memories(self, async_client, mock_store):
+        from epimneme.core.models import Memory, Project
+
+        emu = Project(name="emu")
+        mock_store.get_project.return_value = emu
+        a = Memory(content="alpha", kind="fact", project_id=emu.id)
+        b = Memory(content="other tenant", kind="fact", project_id="elsewhere")
+        self._memories(mock_store, {a.id: a, b.id: b})
+        self._as_agent(["emu"])
+        resp = await async_client.get("/api/entities/pytest/memories", params={"project": "emu"})
+        assert resp.status_code == 200
+        data = resp.json()
+        assert [m["id"] for m in data["memories"]] == [a.id]
+        assert data["hidden"] == 1
+        assert "other tenant" not in resp.text
+
+    @pytest.mark.asyncio
+    async def test_scoped_key_refused_for_other_or_no_project(self, async_client, mock_store):
+        self._memories(mock_store, {})
+        self._as_agent(["emu"])
+        resp = await async_client.get("/api/entities/pytest/memories", params={"project": "secret"})
+        assert resp.status_code == 403
+        resp = await async_client.get("/api/entities/pytest/memories")
+        assert resp.status_code == 400
+        mock_store.get_memories_for_entity.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_entity_memories_limit_bounded(self, async_client, mock_store):
+        self._memories(mock_store, {})
+        resp = await async_client.get("/api/entities/x/memories", params={"limit": 1000})
+        assert resp.status_code == 422
+
+    def test_d3_is_the_old_dashboards_file_with_its_licence(self):
+        import base64
+
+        from epimneme.dashboard import D3_SRI
+
+        body = (UI_DIR / "vendor" / "d3.min.js").read_bytes()
+        assert body.startswith(b"// https://d3js.org v7.9.0")
+        sri = "sha384-" + base64.b64encode(hashlib.sha384(body).digest()).decode()
+        assert sri == D3_SRI
+        licence = (UI_DIR / "vendor" / "LICENSE-d3.txt").read_text(encoding="utf-8")
+        assert "Mike Bostock" in licence and "Permission to use, copy, modify" in licence
+        assert "d3 7.9.0 (ISC)" in (REPO / "NOTICE").read_text(encoding="utf-8")
+
+    def test_d3_is_loaded_by_the_graph_page_only(self):
+        users = sorted(str(p.relative_to(UI_DIR)) for p in UI_DIR.rglob("*")
+                       if p.suffix in (".js", ".html") and "vendor" not in p.parts
+                       and "d3.min.js" in p.read_text(encoding="utf-8"))
+        assert users == ["pages/graph.js"]
+        assert "import('../vendor/d3.min.js')" in (UI_DIR / "pages" / "graph.js").read_text(encoding="utf-8")
+
+    @pytest.mark.asyncio
+    async def test_d3_served_as_javascript(self, async_client):
+        resp = await async_client.get("/ui/static/vendor/d3.min.js")
+        assert resp.status_code == 200
+        assert "javascript" in resp.headers["content-type"]

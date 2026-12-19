@@ -152,6 +152,28 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   and `coordinator-emu` do not match. A name-to-key mapping belongs with Agents & groups.
 - **Activity** is one worker's in-memory buffer (said on the card); events carry no agent name.
 - **A pin is not carried to a new version** when a memory is edited (server behaviour, seen while
+- **Sessions show the 50 most recent plus the open ones.** There is no call to list older
+  sessions or read one by id, so a session outside those cannot be opened from a link.
+- **Entities: the name filter covers the page shown** (200 per page), since `/api/entities`
+  has no name search. Connected entities from `explore` carry no project, so their links
+  assume the project of the entity they were reached from.
+- **Entities: a name in a project and in no project.** The store looks an entity up by name
+  in the project *or* in no project and takes whichever row comes first; `relate` makes its
+  entities in no project, and memories saved with `related_to` were seen linked to those.
+  So an entity's relations and memories may sit on its no-project twin. Server behaviour,
+  not changed here. New route for the drawer: `GET /api/entities/{name}/memories`
+  (`get_auth`, `enforce_project_access`; a non-admin key sees only memories in the project
+  it named, the rest are counted as `hidden`).
+- **Reflection history lives in the server process**: a restart empties "last run" and
+  history. The settings are shown, not editable (they come from the environment).
+- **Graph draws every node in one colour.** The old tab coloured by kind and had a heat
+  map (colour by recency, glow when recalled in the last 5 minutes). Kinds are counted
+  above the drawing and listed in the table; "size by times recalled" replaces the heat
+  map. Colour by kind needs a categorical palette added to the tokens and checked in
+  both themes first.
+- **Graph: the drawing is mouse and touch only;** keyboard and screen-reader users get
+  the same nodes and edges as tables under it, and selecting a row there highlights the
+  node. d3 is the old dashboard's 7.9.0 UMD file (`vendor/README.md`).
   testing; not changed here).
 - **Projects: memory counts and groups are admin-only.** Counts come from `/api/stats/detailed`
   (`by_project`, memories not obsolete, matched by project name) and groups from the new
@@ -185,8 +207,7 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   From name as "you"; `to:all` is not counted. There is no count badge in the sidebar yet (app.js
   has no badge support). The iMessage relay is still to come.
 
-Not built: Entities, Graph, Sessions, Reflection. Reflection buttons stay in the old dashboard
-until its page exists.
+Every page of the old dashboard now has a v2 page. `/classic` stays until Aubrey agrees to retire it.
 
 Not done in this step: a Playwright suite in the repository (the pages were checked with
 Playwright by hand, from a scratch environment; the plan has it as an optional `browser`
