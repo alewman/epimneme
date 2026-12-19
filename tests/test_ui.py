@@ -16,7 +16,7 @@ import pytest
 from epimneme.ui import UI_DIR
 
 REPO = Path(__file__).resolve().parent.parent
-PAGES = ("overview", "boards", "memories")
+PAGES = ("overview", "boards", "memories", "projects", "keys", "agents", "handoffs", "owners")
 
 
 class TestShell:
@@ -204,3 +204,188 @@ class TestRecentCarriesPinned:
         resp = await async_client.get("/api/memories/recent")
         assert resp.status_code == 200
         assert [m["pinned"] for m in resp.json()["memories"]] == [True, False]
+
+
+# ── admin pages: the routes added for Projects, Agents & groups, Hand-offs ──
+
+
+class TestAdminRoutes:
+    """/api/admin/group-grants and /api/admin/handoff/*: admin-only, and a
+    bucket must be one mapped to this owner's keys or groups."""
+
+    XML = b"""<?xml version="1.0" encoding="UTF-8"?>
+<ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+  <Name>handoff-emu</Name><Prefix></Prefix><IsTruncated>false</IsTruncated>
+  <Contents><Key>saturn/carry/a.patch</Key><LastModified>2026-12-18T22:00:00.000Z</LastModified>
+    <ETag>"abc"</ETag><Size>42</Size></Contents>
+  <Contents><Key>emu/x.txt</Key><LastModified>2026-12-17T22:00:00.000Z</LastModified>
+    <ETag>"def"</ETag><Size>7</Size></Contents>
+</ListBucketResult>"""
+
+    @pytest.fixture
+    def cfg(self, mock_store):
+        from unittest.mock import patch
+        from epimneme.core.models import Project
+        from epimneme.handoff import HandoffConfig
+
+        cfg = HandoffConfig(
+            public_url="https://s3.example.test", internal_url="http://garage:3900",
+            access_key_id="GKTESTKEYID", secret_access_key="testsecret",
+            key_buckets={"emu-agents": "handoff-emu", "solo-key": "handoff-solo",
+                         "someone-elses-key": "handoff-other"})
+        mock_store.list_api_keys.return_value = [
+            {"name": "deepseek-pc", "group_id": "g1", "revoked_at": None},
+            {"name": "solo-key", "group_id": None, "revoked_at": None},
+        ]
+        mock_store.list_key_groups.return_value = [
+            {"id": "g1", "name": "emu-agents", "project_count": 2, "members": ["deepseek-pc"]}]
+        mock_store.get_project.side_effect = lambda name: Project(name=name) if name != "gone" else None
+        with patch("epimneme.handoff._config", cfg):
+            yield cfg
+
+    @staticmethod
+    def _as_agent():
+        from epimneme.auth import AuthContext, get_auth, require_admin
+        from epimneme.server import app
+
+        async def _agent():
+            return AuthContext(name="deepseek-pc", role="agent", projects=["saturn"],
+                               source="api_key", group_name="emu-agents", group_id="g1")
+        app.dependency_overrides.pop(require_admin, None)
+        app.dependency_overrides[get_auth] = _agent
+
+    @staticmethod
+    def _resp(body):
+        class _Resp:
+            def __enter__(self): return self
+            def __exit__(self, *a): return False
+            def read(self): return body
+        return _Resp()
+
+    @pytest.mark.asyncio
+    async def test_group_grants(self, async_client, mock_store):
+        mock_store.list_key_group_projects = AsyncMock(return_value=[
+            {"name": "emu-agents", "projects": ["emu", "saturn"]}])
+        resp = await async_client.get("/api/admin/group-grants")
+        assert resp.status_code == 200
+        assert resp.json() == {"groups": [{"name": "emu-agents", "projects": ["emu", "saturn"]}]}
+
+    @pytest.mark.asyncio
+    async def test_buckets_are_this_owners_only(self, async_client, cfg):
+        resp = await async_client.get("/api/admin/handoff/buckets")
+        assert resp.status_code == 200
+        assert resp.json() == {"enabled": True, "buckets": [
+            {"name": "handoff-emu", "holders": ["emu-agents"]},
+            {"name": "handoff-solo", "holders": ["solo-key"]}]}
+
+    @pytest.mark.asyncio
+    async def test_buckets_when_storage_is_off(self, async_client):
+        from unittest.mock import patch
+        from epimneme.handoff import HandoffConfig
+        with patch("epimneme.handoff._config", HandoffConfig()):
+            resp = await async_client.get("/api/admin/handoff/buckets")
+        assert resp.json() == {"enabled": False, "buckets": []}
+
+    @pytest.mark.asyncio
+    async def test_whole_bucket_listing_splits_project(self, async_client, cfg):
+        from unittest.mock import patch
+        with patch("epimneme.handoff.urllib.request.urlopen", return_value=self._resp(self.XML)) as op:
+            resp = await async_client.get("/api/admin/handoff/files", params={"bucket": "handoff-emu"})
+        assert resp.status_code == 200, resp.text
+        assert op.call_args.args[0].startswith("http://garage:3900/handoff-emu?")
+        files = resp.json()["files"]
+        assert [(f["project"], f["path"], f["size"]) for f in files] == [
+            ("saturn", "carry/a.patch", 42), ("emu", "x.txt", 7)]
+
+    @pytest.mark.asyncio
+    async def test_project_listing_uses_its_prefix(self, async_client, cfg):
+        from unittest.mock import patch
+        import urllib.parse
+        with patch("epimneme.handoff.urllib.request.urlopen", return_value=self._resp(self.XML)) as op:
+            resp = await async_client.get("/api/admin/handoff/files",
+                                          params={"bucket": "handoff-emu", "project": "saturn"})
+        assert resp.status_code == 200
+        q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(op.call_args.args[0]).query))
+        assert q["prefix"] == "saturn/"
+
+    @pytest.mark.asyncio
+    async def test_bucket_not_of_this_owner_is_refused(self, async_client, cfg):
+        for bucket in ("handoff-other", "no-such-bucket"):
+            files = await async_client.get("/api/admin/handoff/files", params={"bucket": bucket})
+            url = await async_client.post("/api/admin/handoff/url",
+                                          json={"bucket": bucket, "project": "emu", "path": "x.txt"})
+            assert files.status_code == 404, bucket
+            assert url.status_code == 404, bucket
+
+    @pytest.mark.asyncio
+    async def test_unknown_project_is_404(self, async_client, cfg):
+        files = await async_client.get("/api/admin/handoff/files", params={"bucket": "handoff-emu", "project": "gone"})
+        url = await async_client.post("/api/admin/handoff/url",
+                                      json={"bucket": "handoff-emu", "project": "gone", "path": "x.txt"})
+        assert files.status_code == 404
+        assert url.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_download_link_is_get_in_the_named_bucket(self, async_client, cfg):
+        resp = await async_client.post("/api/admin/handoff/url",
+                                       json={"bucket": "handoff-emu", "project": "saturn", "path": "carry/a.patch",
+                                             "method": "PUT"})
+        assert resp.status_code == 200, resp.text
+        body = resp.json()
+        assert body["method"] == "GET"          # a method in the body is ignored: download only
+        assert body["bucket"] == "handoff-emu"
+        assert body["key"] == "saturn/carry/a.patch"
+        assert body["url"].startswith("https://s3.example.test/handoff-emu/saturn/carry/a.patch?")
+
+    @pytest.mark.asyncio
+    async def test_bad_path_refused(self, async_client, cfg):
+        resp = await async_client.post("/api/admin/handoff/url",
+                                       json={"bucket": "handoff-emu", "project": "saturn", "path": "../x"})
+        assert resp.status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_agent_key_is_refused_everywhere(self, async_client, cfg, mock_store):
+        mock_store.list_key_group_projects = AsyncMock(return_value=[])
+        self._as_agent()
+        calls = [
+            async_client.get("/api/admin/group-grants"),
+            async_client.get("/api/admin/handoff/buckets"),
+            async_client.get("/api/admin/handoff/files", params={"bucket": "handoff-emu", "project": "saturn"}),
+            async_client.post("/api/admin/handoff/url",
+                              json={"bucket": "handoff-emu", "project": "saturn", "path": "a.txt"}),
+        ]
+        for call in calls:
+            resp = await call
+            assert resp.status_code == 403, resp.request.url
+
+    @pytest.mark.asyncio
+    async def test_agent_routes_unchanged(self, async_client, cfg):
+        # The agent's own routes still resolve the bucket from its key or group.
+        self._as_agent()
+        resp = await async_client.post("/api/handoff/url",
+                                       json={"project": "saturn", "path": "a.txt", "method": "GET"})
+        assert resp.status_code == 200, resp.text
+        assert resp.json()["bucket"] == "handoff-emu"
+        other = await async_client.post("/api/handoff/url",
+                                        json={"project": "emu", "path": "a.txt", "method": "GET"})
+        assert other.status_code == 403
+
+
+from tests.test_integration import _pg_available, store  # noqa: E402,F401  (the live-DB fixture)
+
+
+@pytest.mark.skipif(not _pg_available(), reason="PostgreSQL not reachable")
+class TestGroupGrantsStore:
+    @pytest.mark.asyncio
+    async def test_lists_each_groups_projects_for_this_owner_only(self, store):
+        from epimneme.tenancy import set_current_owner, current_owner
+
+        mine = current_owner()
+        await store.create_key_group("ui-grp-a", ["emu", "saturn", "emu"])
+        await store.create_key_group("ui-grp-b", [])
+        await store.create_key_group("ui-grp-other", ["secret"], owner_id="someone-else")
+        set_current_owner(mine)
+        got = {g["name"]: g["projects"] for g in await store.list_key_group_projects()}
+        assert got.get("ui-grp-a") == ["emu", "saturn"]
+        assert got.get("ui-grp-b") == []
+        assert "ui-grp-other" not in got

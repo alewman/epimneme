@@ -1840,6 +1840,17 @@ class PostgresStore:
             )
             return [dict(r) for r in await cur.fetchall()]
 
+    async def list_key_group_projects(self) -> list[dict]:
+        """Each of the served owner's groups with its own project list
+        (``[{name, projects}]``). For the admin UI's Projects page."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT name, projects FROM key_groups WHERE owner_id = %s ORDER BY name",
+                (current_owner(),),
+            )
+            return [{"name": r["name"], "projects": list(r["projects"] or [])}
+                    for r in await cur.fetchall()]
+
     async def set_api_key_group(self, key_name: str, group_name: Optional[str]) -> bool:
         """Put a key in a group (or take it out with None)."""
         async with self.pool.connection() as conn:

@@ -384,6 +384,109 @@ async def dashboard():
     return HTMLResponse(content=body, headers=headers)
 
 
+# ── UI v2: admin ─────────────────────────────────────────────────────────────
+# Routes the admin pages (Projects, Agents & groups, Hand-offs) need and no
+# existing route gives. All admin-only (require_admin, like /api/admin/keys);
+# none changes what an agent key can reach.
+
+from pydantic import BaseModel as _UIBaseModel
+
+
+@app.get("/api/admin/group-grants")
+async def api_ui_group_grants(auth: AuthContext = Depends(require_admin)):
+    """Each key group's own project list (GET /api/admin/groups gives only
+    the count). The Projects page uses it to say which group holds a project."""
+    return {"groups": await get_manager().store.list_key_group_projects()}
+
+
+async def _ui_owner_buckets() -> dict[str, list[str]]:
+    """Hand-off buckets the served owner's keys and groups map to:
+    ``{bucket: [key or group name, ...]}``. A bucket named only by another
+    owner's key or group is left out."""
+    cfg = handoff_mod.get_config()
+    store = get_manager().store
+    keys = [k for k in await store.list_api_keys() if not k.get("revoked_at")]
+    group_ids = {k.get("group_id") for k in keys if k.get("group_id")}
+    groups = {g["name"] for g in await store.list_key_groups() if g.get("id") in group_ids}
+    mine = {k["name"] for k in keys} | groups
+    out: dict[str, list[str]] = {}
+    for holder, bucket in sorted(cfg.key_buckets.items()):
+        if holder in mine:
+            out.setdefault(bucket, []).append(holder)
+    return out
+
+
+async def _ui_check_bucket(bucket: str) -> None:
+    if not handoff_mod.get_config().enabled:
+        raise HTTPException(status_code=503, detail="hand-off storage is not configured on this server")
+    if bucket not in await _ui_owner_buckets():
+        raise HTTPException(status_code=404, detail=f"bucket '{bucket}' is not a hand-off bucket of yours")
+
+
+@app.get("/api/admin/handoff/buckets")
+async def api_ui_handoff_buckets(auth: AuthContext = Depends(require_admin)):
+    """The hand-off buckets, and which keys or groups use each. The browser
+    signs in as a person, who has no bucket of their own, so the admin pages
+    pick one of these by name."""
+    cfg = handoff_mod.get_config()
+    if not cfg.enabled:
+        return {"enabled": False, "buckets": []}
+    buckets = await _ui_owner_buckets()
+    return {"enabled": True,
+            "buckets": [{"name": b, "holders": h} for b, h in sorted(buckets.items())]}
+
+
+@app.get("/api/admin/handoff/files")
+async def api_ui_handoff_files(
+    bucket: str,
+    project: str = "",
+    limit: int = Query(default=1000, ge=1, le=1000),
+    auth: AuthContext = Depends(require_admin),
+):
+    """Files in one hand-off bucket, under ``<project>/`` or, with no
+    project, the whole bucket (first ``limit`` keys)."""
+    import asyncio
+    await _ui_check_bucket(bucket)
+    if project:
+        if "/" in project:
+            raise HTTPException(status_code=400, detail="project may not contain '/'")
+        await _require_existing_project(project)
+    try:
+        files, truncated = await asyncio.to_thread(
+            handoff_mod.list_objects, handoff_mod.get_config(), bucket=bucket,
+            prefix=f"{project}/" if project else "", limit=limit)
+    except OSError as e:
+        logger.warning(f"Hand-off listing failed: {e}")
+        raise HTTPException(status_code=502, detail="hand-off storage did not answer")
+    for f in files:
+        f["project"], _, f["path"] = f["key"].partition("/")
+    return {"bucket": bucket, "project": project or None, "files": files, "truncated": truncated}
+
+
+class _UIHandoffLinkRequest(_UIBaseModel):
+    bucket: str
+    project: str
+    path: str
+
+
+@app.post("/api/admin/handoff/url")
+async def api_ui_handoff_url(req: _UIHandoffLinkRequest, auth: AuthContext = Depends(require_admin)):
+    """A download (GET) link for one file in a named bucket. Download only:
+    the admin pages never upload."""
+    await _ui_check_bucket(req.bucket)
+    await _require_existing_project(req.project)
+    try:
+        out = handoff_mod.make_url(
+            handoff_mod.get_config(), key_name=auth.name, project=req.project,
+            path=req.path, method="GET", bucket=req.bucket)
+    except handoff_mod.HandoffError as e:
+        raise HTTPException(status_code=e.status, detail=str(e))
+    logger.info(f"Hand-off URL for admin '{auth.name}': GET {out['key']} in {out['bucket']}")
+    await get_activity_bus().emit(EventType.HANDOFF, f"GET URL issued to {auth.name} (admin UI)",
+                                  project=req.project, detail=f"GET {out['key']}")
+    return out
+
+
 # The new UI (dashboard v2) at /ui/, beside the old one until every page is
 # ported. See epimneme/ui.py and docs/dashboard-v2.md.
 from epimneme.ui import register_ui
