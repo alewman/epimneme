@@ -235,3 +235,28 @@ dialog.dlg .row { margin-top: 16px; justify-content: flex-end; }
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 30; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
 .toast { background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 6px; max-width: 420px; }
 .toast.bad { background: var(--bad); color: var(--surf); }
+
+/* ── knowledge pages ── */
+/* Entities: the memories linked to an entity */
+.ent-mems > li { padding: 8px 0; display: flex; flex-direction: column; gap: 4px; }
+/* Reflection: the last run's log */
+.refl-log { margin: 0; max-height: 360px; overflow: auto; padding: 10px 12px; border-radius: 6px;
+  background: var(--sunk); color: var(--ink); }
+/* Graph: one colour for every node (kind is in the table and the title, not in a hue);
+   a selected node and its neighbours stand out, the rest recede. */
+.g-num { width: 90px; }
+.graph-canvas { min-height: 380px; }
+.graph-svg { display: block; width: 100%; height: auto; background: var(--bg); border-radius: 8px 8px 0 0;
+  cursor: grab; touch-action: none; }
+.graph-link { stroke: var(--line2); stroke-opacity: .7; }
+.graph-arrow { fill: var(--line2); }
+.graph-node { fill: var(--accent); stroke: var(--surf); stroke-width: 1.5px; cursor: pointer; }
+.graph-label { fill: var(--ink); font-family: var(--sans); font-size: 10px; pointer-events: none; }
+.graph-elabel { fill: var(--ink3); font-family: var(--mono); font-size: 8px; pointer-events: none; }
+.graph-svg.has-sel .graph-node, .graph-svg.has-sel .graph-label, .graph-svg.has-sel .graph-elabel { opacity: .25; }
+.graph-svg.has-sel .graph-link { stroke-opacity: .15; }
+.graph-svg.has-sel .graph-node.is-near, .graph-svg.has-sel .graph-label.is-on { opacity: 1; }
+.graph-svg.has-sel .graph-node.is-sel { opacity: 1; fill: var(--ink); stroke: var(--accent); stroke-width: 3px; }
+.graph-svg.has-sel .graph-link.is-on { stroke: var(--accent); stroke-opacity: 1; }
+.graph-tables > summary { cursor: pointer; }
+.graph-tables h3.card-pad { padding-bottom: 0; }

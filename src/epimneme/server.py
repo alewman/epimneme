@@ -384,6 +384,47 @@ async def dashboard():
     return HTMLResponse(content=body, headers=headers)
 
 
+# ── UI v2: knowledge ─────────────────────────────────────────────────────────
+
+
+@app.get("/api/entities/{entity_name}/memories")
+async def api_entity_memories(
+    entity_name: str,
+    project: Optional[str] = None,
+    limit: int = Query(default=20, ge=1, le=100),
+    auth: AuthContext = Depends(get_auth),
+):
+    """The current (not obsolete) memories linked to an entity, newest first.
+
+    Added for the Entities page. The entity is looked up as ``explore`` does:
+    by name in ``project`` (or in no project when it is omitted). A link can
+    join an entity to a memory of another project, so a non-admin key sees
+    only the linked memories that belong to the project it named; the rest
+    are counted in ``hidden``, not shown.
+    """
+    auth.enforce_project_access(project)
+    mgr = get_manager()
+    project_id = await mgr._resolve_project_id(project)
+    ids = await mgr.store.get_memories_for_entity(entity_name, project_id=project_id, limit=limit)
+    rows, hidden = [], 0
+    for mid in ids:
+        m = await mgr.store.get_memory(mid)
+        if m is None:
+            continue
+        if auth.role != "admin" and m.project_id != project_id:
+            hidden += 1
+            continue
+        rows.append({
+            "id": m.id,
+            "kind": m.kind.value if hasattr(m.kind, "value") else m.kind,
+            "subject": m.subject,
+            "content": (m.content or "")[:300],
+            "project_id": m.project_id,
+            "created_at": m.created_at.isoformat() if m.created_at else None,
+        })
+    return {"entity": entity_name, "memories": rows, "hidden": hidden}
+
+
 # The new UI (dashboard v2) at /ui/, beside the old one until every page is
 # ported. See epimneme/ui.py and docs/dashboard-v2.md.
 from epimneme.ui import register_ui

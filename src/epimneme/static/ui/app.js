@@ -20,9 +20,9 @@ const NAV = [
   ['Memory', [
     { id: 'memories', label: 'Memories', keys: 'g m', tag: 'ep-memories', load: () => import('./pages/memories.js') },
     { label: 'Projects', soon: true },
-    { label: 'Entities', old: true },
-    { label: 'Graph', old: true },
-    { label: 'Sessions', old: true },
+    { id: 'entities', label: 'Entities', keys: 'g e', tag: 'ep-entities', load: () => import('./pages/entities.js') },
+    { id: 'graph', label: 'Graph', keys: 'g n', tag: 'ep-graph', load: () => import('./pages/graph.js') },
+    { id: 'sessions', label: 'Sessions', keys: 'g s', tag: 'ep-sessions', load: () => import('./pages/sessions.js') },
   ]],
   ['Agents', [
     { label: 'Keys', old: true },
@@ -30,7 +30,7 @@ const NAV = [
     { label: 'Hand-offs', soon: true },
   ]],
   ['System', [
-    { label: 'Reflection', old: true },
+    { id: 'reflection', label: 'Reflection', keys: 'g r', tag: 'ep-reflection', load: () => import('./pages/reflection.js') },
     { label: 'Activity', old: true },
     { label: 'Backups', old: true },
     { label: 'Diagnostics', old: true },
