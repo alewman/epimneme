@@ -337,6 +337,31 @@ class TestEntitiesAPI:
         assert resp.status_code == 200
         data = resp.json()
         assert "uses" in data["message"]
+        assert mock_manager.relate_entities.call_args.kwargs["project_name"] is None
+
+    @pytest.mark.asyncio
+    async def test_relate_passes_the_project(self, async_client, mock_manager):
+        mock_manager.relate_entities = AsyncMock(return_value="a --[uses]--> b")
+        resp = await async_client.post("/api/entities/relate", json={
+            "from_entity": "a", "relation": "uses", "to_entity": "b", "project": "saturn"})
+        assert resp.status_code == 200
+        assert mock_manager.relate_entities.call_args.kwargs["project_name"] == "saturn"
+
+    @pytest.mark.asyncio
+    async def test_relate_refuses_a_project_the_key_lacks(self, async_client, mock_manager):
+        from epimneme.auth import AuthContext, get_auth
+        from epimneme.server import app
+        mock_manager.relate_entities = AsyncMock(return_value="x")
+        app.dependency_overrides[get_auth] = lambda: AuthContext(
+            name="scoped", role="agent", projects=["emu"], source="api_key")
+        one = await async_client.post("/api/entities/relate", json={
+            "from_entity": "a", "relation": "uses", "to_entity": "b", "project": "delta-it"})
+        bulk = await async_client.post("/api/bulk/relationships", json={"project": "emu", "relationships": [
+            {"from_entity": "a", "relation": "r", "to_entity": "b"},
+            {"from_entity": "c", "relation": "r", "to_entity": "d", "project": "delta-it"}]})
+        assert one.status_code == 403
+        assert bulk.status_code == 403
+        mock_manager.relate_entities.assert_not_called()      # a refused batch writes nothing
 
     @pytest.mark.asyncio
     async def test_explore_entity(self, async_client, mock_manager):

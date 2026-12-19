@@ -1363,7 +1363,10 @@ class PostgresStore:
                 )
             existing_rows = await cur.fetchall()
 
-        existing_by_name = {r["name"]: self._row_to_entity(r) for r in existing_rows}
+        # A project's own entity wins over a global one of the same name.
+        existing_by_name: dict = {}
+        for r in sorted(existing_rows, key=lambda r: r["project_id"] == proj_key):
+            existing_by_name[r["name"]] = self._row_to_entity(r)
 
         # Create missing entities
         for name in entity_names:
@@ -1480,10 +1483,14 @@ class PostgresStore:
         gid = self._global_pid()
         async with self.pool.connection() as conn:
             if project_id:
+                # The project's own entity wins over a global one of the same
+                # name (both can exist; without ORDER BY the pick was arbitrary).
                 cur = await conn.execute(
                     """SELECT * FROM entities
-                       WHERE name = %s AND (project_id = %s OR project_id = %s)""",
-                    (name, project_id, gid),
+                       WHERE name = %s AND (project_id = %s OR project_id = %s)
+                       ORDER BY (project_id = %s) DESC
+                       LIMIT 1""",
+                    (name, project_id, gid, project_id),
                 )
             else:
                 cur = await conn.execute(
@@ -1564,17 +1571,22 @@ class PostgresStore:
 
     # ── Relationships (Graph) ────────────────────────────────────────────
 
-    async def relate(self, rel: Relationship) -> None:
-        from_ent = await self.get_entity(rel.from_entity)
-        to_ent = await self.get_entity(rel.to_entity)
+    async def relate(self, rel: Relationship, project_id: Optional[str] = None) -> None:
+        """Join two entities. With a project, each name resolves to the
+        project's own entity, else the owner's global one, and a missing one
+        is made in the project; without, only global entities are used and
+        made (the old behaviour, which made global copies of project
+        entities when callers could not name the project)."""
+        from_ent = await self.get_entity(rel.from_entity, project_id)
+        to_ent = await self.get_entity(rel.to_entity, project_id)
 
         if not from_ent:
             from_ent = await self.track_entity(
-                Entity(name=rel.from_entity, kind=EntityKind.CONCEPT)
+                Entity(name=rel.from_entity, kind=EntityKind.CONCEPT, project_id=project_id)
             )
         if not to_ent:
             to_ent = await self.track_entity(
-                Entity(name=rel.to_entity, kind=EntityKind.CONCEPT)
+                Entity(name=rel.to_entity, kind=EntityKind.CONCEPT, project_id=project_id)
             )
 
         async with self.pool.connection() as conn:

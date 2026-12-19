@@ -1347,6 +1347,7 @@ class MemoryManager:
         relation: str,
         to_entity: str,
         properties: Optional[dict] = None,
+        project_name: Optional[str] = None,
     ) -> str:
         rel = Relationship(
             from_entity=from_entity,
@@ -1354,12 +1355,16 @@ class MemoryManager:
             relation=relation,
             properties=properties or {},
         )
-        await self.store.relate(rel)
+        # create=True as remember() does: an unknown name would otherwise give a
+        # stand-in id and the new entity a dangling project.
+        project_id = await self._resolve_project_id(project_name, create=True) if project_name else None
+        await self.store.relate(rel, project_id=project_id)
 
         bus = get_activity_bus()
         await bus.emit(
             EventType.ENTITY,
             f"{from_entity} --[{relation}]--> {to_entity}",
+            project=project_name,
         )
 
         return f"{from_entity} --[{relation}]--> {to_entity}"

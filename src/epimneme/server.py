@@ -1087,11 +1087,13 @@ async def api_relate_entities(
     req: RelateEntitiesRequest,
     auth: AuthContext = Depends(get_auth),
 ):
+    auth.enforce_project_access(req.project)
     mgr = get_manager()
     result = await mgr.relate_entities(
         from_entity=req.from_entity,
         relation=req.relation,
         to_entity=req.to_entity,
+        project_name=req.project,
     )
     return {"message": result}
 
@@ -1254,12 +1256,16 @@ async def api_bulk_relate(
 ):
     """Create multiple entity relationships in one request. Max 200 per call."""
     mgr = get_manager()
+    # Check every item's project before writing any, so a refusal writes nothing.
+    for item in req.relationships:
+        auth.enforce_project_access(item.project or req.project)
     results = []
     for item in req.relationships:
         msg = await mgr.relate_entities(
             from_entity=item.from_entity,
             relation=item.relation,
             to_entity=item.to_entity,
+            project_name=item.project or req.project,
         )
         results.append(msg)
     return {"total": len(results), "relationships": results}
@@ -2214,11 +2220,15 @@ async def entity_relate(
     from_entity: str,
     relation: str,
     to_entity: str,
+    project: Optional[str] = None,
 ) -> str:
     """Create a directed relationship between two entities.
 
     Builds the knowledge graph edges. Both entities are auto-created if
-    they don't exist yet (as kind=concept).
+    they don't exist yet (as kind=concept). Pass the project the entities
+    belong to: with it, names resolve to that project's entities (else the
+    global ones) and new ones are made there; without it, only global
+    entities are used, and a project entity gets a separate global copy.
 
     Common relations: depends_on, part_of, uses, implements, created_by,
     replaces, tests, configures, deploys, calls, extends, contains
@@ -2227,11 +2237,16 @@ async def entity_relate(
         from_entity: Source entity name (the subject)
         relation: Relationship type (verb-like, e.g. "depends_on")
         to_entity: Target entity name (the object)
+        project: Project whose entities to join (recommended)
     """
-    await get_mcp_auth(ctx)
+    if project:
+        await _mcp_enforce_project(ctx, project)
+    else:
+        await get_mcp_auth(ctx)
     mgr = get_manager()
     return await mgr.relate_entities(
-        from_entity=from_entity, relation=relation, to_entity=to_entity
+        from_entity=from_entity, relation=relation, to_entity=to_entity,
+        project_name=project,
     )
 
 

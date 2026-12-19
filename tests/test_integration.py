@@ -437,6 +437,32 @@ class TestEntitiesAndGraph:
         assert rels[0].relation == "imports"
         assert rels[0].to_entity == "auth.py"
 
+    async def test_relate_in_a_project_uses_its_entities(self, store: PostgresStore):
+        proj = await store.create_project(Project(name="saturn"))
+        a = await store.track_entity(Entity(name="vdp2.py", kind=EntityKind.FILE, project_id=proj.id))
+        await store.relate(Relationship(from_entity="vdp2.py", to_entity="scu.py", relation="calls"),
+                           project_id=proj.id)
+        # No global copy of the project's entity, and the new one is the project's.
+        assert await store.get_entity("vdp2.py") is None
+        assert await store.get_entity("scu.py") is None
+        scu = await store.get_entity("scu.py", proj.id)
+        assert scu is not None and scu.project_id == proj.id
+        rels = await store._get_relationships_for(a.id)
+        assert [(r.relation, r.to_entity) for r in rels] == [("calls", "scu.py")]
+
+    async def test_project_entity_wins_over_a_global_one(self, store: PostgresStore):
+        proj = await store.create_project(Project(name="saturn"))
+        glob = await store.track_entity(Entity(name="dup.py", kind=EntityKind.FILE))
+        mine = await store.track_entity(Entity(name="dup.py", kind=EntityKind.FILE, project_id=proj.id))
+        assert glob.id != mine.id
+        for _ in range(3):
+            assert (await store.get_entity("dup.py", proj.id)).id == mine.id
+        assert (await store.get_entity("dup.py")).id == glob.id
+
+    async def test_relate_without_project_is_global_as_before(self, store: PostgresStore):
+        await store.relate(Relationship(from_entity="g1", to_entity="g2", relation="r"))
+        assert await store.get_entity("g1") is not None
+
     async def test_get_relationships_batch(self, store: PostgresStore):
         a = await store.track_entity(Entity(name="x.py", kind=EntityKind.FILE))
         b = await store.track_entity(Entity(name="y.py", kind=EntityKind.FILE))

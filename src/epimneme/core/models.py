@@ -390,6 +390,7 @@ class RelateEntitiesRequest(BaseModel):
     from_entity: str
     relation: str
     to_entity: str
+    project: Optional[str] = Field(None, description="Project whose entities to join; omit for global entities")
 
 
 class CreateKeyRequest(BaseModel):
@@ -471,11 +472,13 @@ class BulkRelateItem(BaseModel):
     from_entity: str
     relation: str
     to_entity: str
+    project: Optional[str] = Field(None, description="Overrides the request's project for this item")
 
 
 class BulkRelateRequest(BaseModel):
     """POST /api/bulk/relationships"""
     relationships: list[BulkRelateItem] = Field(..., min_length=1, max_length=200)
+    project: Optional[str] = Field(None, description="Project whose entities to join; omit for global entities")
 
 
 class BulkImportRequest(BaseModel):
