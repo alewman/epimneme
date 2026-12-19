@@ -19,22 +19,22 @@ const NAV = [
   ]],
   ['Memory', [
     { id: 'memories', label: 'Memories', keys: 'g m', tag: 'ep-memories', load: () => import('./pages/memories.js') },
-    { label: 'Projects', soon: true },
+    { id: 'projects', label: 'Projects', keys: 'g p', tag: 'ep-projects', load: () => import('./pages/projects.js') },
     { label: 'Entities', old: true },
     { label: 'Graph', old: true },
     { label: 'Sessions', old: true },
   ]],
   ['Agents', [
-    { label: 'Keys', old: true },
-    { label: 'Agents & groups', soon: true },
-    { label: 'Hand-offs', soon: true },
+    { id: 'keys', label: 'Keys', keys: 'g k', tag: 'ep-keys', load: () => import('./pages/keys.js') },
+    { id: 'agents', label: 'Agents & groups', keys: 'g a', tag: 'ep-agents', load: () => import('./pages/agents.js') },
+    { id: 'handoffs', label: 'Hand-offs', keys: 'g h', tag: 'ep-handoffs', load: () => import('./pages/handoffs.js') },
   ]],
   ['System', [
     { label: 'Reflection', old: true },
     { label: 'Activity', old: true },
     { label: 'Backups', old: true },
     { label: 'Diagnostics', old: true },
-    { label: 'Owners', soon: true },
+    { id: 'owners', label: 'Owners', tag: 'ep-owners', load: () => import('./pages/owners.js') },
   ]],
 ];
 const PAGES = NAV.flatMap(([, items]) => items).filter((p) => p.id);
