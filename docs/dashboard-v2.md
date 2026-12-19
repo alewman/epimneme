@@ -1,0 +1,158 @@
+<!-- SPDX-License-Identifier: MIT -->
+# The admin UI, version 2 (`/ui/`)
+
+Status 2026-12-18: foundation and three pages (Overview, Boards, Memories) on branch
+`dashboard-v2`. Not merged, not deployed. The old dashboard at `/` is untouched and stays
+until every page below is ported.
+
+## What it is
+
+- **No build step.** The browser loads ES modules straight from `src/epimneme/static/ui/`.
+  No npm, no bundler, nothing fetched from another host. The image stays Python-only.
+- **Lit**, vendored (`vendor/lit-core.min.js`, pinned, hash in `vendor/README.md`). Lit escapes
+  whatever is interpolated into ``html`...` ``, which closes the class of bug the old dashboard
+  had (markup built from strings). `tests/test_ui.py` bans the ways around it (`innerHTML`,
+  `unsafeHTML`, ...).
+- **Auth is the server's, unchanged.** The page makes same-origin requests; behind the OAuth
+  proxy the proxy adds `X-Forwarded-User`. The page never sees or stores a key. The shell
+  (`/ui/...`) holds no data, so it is served without auth like `/`.
+- **Strict policy.** `script-src 'self'; style-src 'self'`: no nonce, no `unsafe-inline`.
+  So: no inline `<script>`, no `style="..."` attributes (use a class), no `on...=` attributes.
+
+## Files
+
+```
+src/epimneme/ui.py              routes: /ui, /ui/{page} -> the shell; /ui/static/* -> files; headers
+src/epimneme/static/ui/
+  index.html                    the shell: one <ep-app>, the stylesheet, two scripts
+  theme.js                      applies a remembered theme before first paint
+  styles.css                    design tokens (light + dark) and every class
+  app.js                        <ep-app>: sidebar (NAV), top bar, theme button, keyboard, page loader
+  router.js                     current() href() go() setQuery(): paths and query strings
+  api.js                        api(path, {method, params, body, signal}) -> JSON or ApiError
+  page.js                       EpPage (base class) and Resource (loading / error / ok holder)
+  ui.js                         shared pieces: chip, dataTable, drawer, loading/errorState/empty,
+                                resourceView, when/ago/count, toast, confirmDialog
+  boards-model.js               tags -> messages -> threads; no DOM, tested with Node
+  boards-data.js                fetches boards; shared by Boards and Overview
+  pages/overview.js boards.js memories.js
+  vendor/  fonts/               Lit and IBM Plex, with licences and a README of sources + sha256
+tests/test_ui.py                serving, headers, whoami, file rules, vendored hashes
+tests/ui/boards-model.test.mjs  the boards reading (run by test_ui.py when Node is present)
+```
+
+## Design rules
+
+- Colours only through the tokens at the top of `styles.css` (`--ink`, `--surf`, `--accent`...).
+  One accent (ultramarine). Amber (`chip(..., 'warn')`) means "waiting on you" or a caution; green
+  is done/verified; red is a failure or a destructive action. Every text pair is at least 4.5:1 in
+  both themes: check a new pair before using it.
+- Sans for prose, mono (`.mono`) for things a person might copy: names, ids, tags, paths.
+- Real elements: a link (`<a href>`) for anything with an address, a `<button>` for an action,
+  a `<label for>` on every input, a `<th scope>` on table headers. If a view can be linked to,
+  make it a link built with `href()` so it works with middle-click and the back button.
+- State worth sharing lives in the query string (`setQuery`), not in component fields.
+- An empty result says why it is empty and what to do; an error shows the server's own `detail`
+  and a retry. Use `resourceView` and you get both.
+- Never claim more than the data says. Example: only an exact `written_by == from:` is called
+  "verified"; a different key is shown, not called forged.
+
+## How to add a page
+
+Port in this order, simplest first: Projects, Sessions, Keys (+ groups), Entities, Backups,
+Reflection, Diagnostics, Activity, Graph, Hand-offs, Owners.
+
+1. **Create `pages/<id>.js`.** Copy the shape of `pages/memories.js` (a list with filters and
+   a drawer) or `pages/overview.js` (independent cards):
+
+   ```js
+   // SPDX-License-Identifier: MIT
+   import { html } from '../vendor/lit-core.min.js';
+   import { api } from '../api.js';
+   import { EpPage, Resource } from '../page.js';
+   import { dataTable, resourceView, when } from '../ui.js';
+
+   class EpSessions extends EpPage {
+     constructor() { super(); this.rows = new Resource(this); }
+     connectedCallback() {
+       super.connectedCallback();
+       this.rows.load(() => api('/api/admin/sessions/open', { signal: this.signal }));
+     }
+     render() {
+       return html`<div class="page"><h1>Sessions</h1>
+         <section class="card" aria-label="Open sessions">
+           ${resourceView(this.rows, (d) => dataTable({ label: 'Open sessions', rows: d.sessions,
+             empty: 'No session is open.',
+             columns: [{ label: 'Task', cell: (s) => s.task }, { label: 'Started', cell: (s) => when(s.started_at) }] }))}
+         </section></div>`;
+     }
+   }
+   customElements.define('ep-sessions', EpSessions);
+   ```
+
+2. **Register it** in `NAV` in `app.js`: replace the entry's `old: true` (or `soon: true`) with
+   `id`, `tag`, `load: () => import('./pages/<id>.js')` and, if a letter is free, `keys: 'g x'`.
+   Add the id to `PAGES` in `tests/test_ui.py`.
+3. **React to the address.** `this.query` is replaced on every change; override
+   `willUpdate(changed)` and reload when the values you care about differ (see
+   `memories.js`, which refetches on `q/project/kind/offset` but not on `id`).
+4. **Polling:** `this.every(ms, fn)`; it stops when the page is left. Pass `{quiet: true}` to
+   `Resource.load` so a refresh does not flash a spinner.
+5. **Actions:** `await api(..., {method: 'POST'})`, then `toast('Done')`; on failure
+   `toast(e.message, 'bad')`. Anything destructive goes through `confirmDialog` with the thing's
+   name in the title.
+6. **Old code is reference, not source.** Read the tab in `templates/dashboard.html` for which
+   endpoints it calls and what it shows; write the template fresh with `html`. Do not carry
+   over `innerHTML`, `esc()` or `data-*` click delegation.
+7. **Check it:** `pytest tests/test_ui.py`, then load the page in both themes, at 390 px wide,
+   with the keyboard only, and with an empty database. When the old tab has nothing the new
+   page lacks, say so in the PR; the old tab is deleted only when Aubrey agrees.
+
+Graph needs d3: vendor it the same way as Lit (file, licence, row in `vendor/README.md`) and
+load it with `import()` inside the Graph page only.
+
+## Boards: the convention the page reads
+
+A board is a project in log mode. A message is a memory in it tagged `msg`, with `to:<name>`
+(or `to:all`), `from:<name>`, `thread:<slug>`, and optionally `kind:<question|ack|ready|blocked|
+progress|merged>`, `file:<hand-off path>` and `done`. This is the agents' own convention; the
+server knows nothing of it. `boards-model.js` holds the reading:
+
+- A thread is **done** when any of its messages carries `done` (the same rule as the agents'
+  inbox helper). Messages written afterwards are counted and shown, not treated as a reopen.
+- An open thread **waits on** whoever its latest message is addressed to.
+- `from:` is a claim. `written_by` is set by the server from the key. The page shows both.
+- A reply is `POST /api/memories` with those tags, kind `observation`. "From" defaults to the
+  sign-in name without its domain and is remembered in the browser (`epimneme.boardName`).
+
+## Server changes made for the UI
+
+- `GET /api/whoami` (new): the caller's `name`, `role`, `source`, `group`, `all_projects`.
+  Needed because nothing else told the page what `written_by` a reply will get or which name
+  is "you". About the caller only, so there is no project to scope.
+- `GET /api/memories/recent` rows now carry `pinned` (additive).
+
+## What is left
+
+Known limits of the three pages (each is a server gap, deliberately not papered over):
+
+- **Search covers one project.** `/api/memories/search` with no project searches only the
+  memories that belong to none. The page says so. A cross-project search needs a server change.
+- **"Pinned only" filters the page shown**, since `recent` has no pinned filter.
+- **A memory opened by id** that is not among the listed rows shows its text and versions but
+  not its project, writer or pin, and cannot be changed: there is no `GET /api/memories/{id}`.
+- **Boards read at most 2,000 messages per board** (four calls of 500) and group them in the
+  browser. A longer board needs a server-side thread index.
+- **Overview "Key last used"** matches a `to:` name to a key of exactly that name; `coordinator`
+  and `coordinator-emu` do not match. A name-to-key mapping belongs with Agents & groups.
+- **Activity** is one worker's in-memory buffer (said on the card); events carry no agent name.
+- **A pin is not carried to a new version** when a memory is edited (server behaviour, seen while
+  testing; not changed here).
+
+Not built: Projects, Entities, Graph, Sessions, Keys, Agents & groups, Hand-offs, Reflection,
+Activity, Backups, Diagnostics, Owners, and the "Waiting on you" queue. Backup and reflection
+buttons stay in the old dashboard until their pages exist.
+
+Not done in this step: a Playwright suite in the repository (the pages were checked with
+Playwright by hand, from a scratch environment; the plan has it as an optional `browser`
+marker), and the deploy check that the proxy routes `/ui/` through the same OAuth chain as `/`.
