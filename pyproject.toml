@@ -49,7 +49,7 @@ epimneme-manage = "epimneme.manage:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/epimneme"]
-artifacts = ["src/epimneme/templates/*.html", "src/epimneme/static/**/*"]
+artifacts = ["src/epimneme/static/**/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

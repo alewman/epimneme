@@ -57,11 +57,10 @@ class TestShell:
         assert resp.headers["location"] == "/ui/"
 
     @pytest.mark.asyncio
-    async def test_old_dashboard_still_served(self, async_client):
-        resp = await async_client.get("/classic")
-        assert resp.status_code == 200
-        assert "<ep-app>" not in resp.text
-        assert "nonce-" in resp.headers["content-security-policy"]
+    async def test_old_dashboard_address_lands_on_the_new_ui(self, async_client):
+        resp = await async_client.get("/classic", follow_redirects=False)
+        assert resp.status_code == 308
+        assert resp.headers["location"] == "/ui/"
 
 
 class TestStatic:
@@ -524,11 +523,11 @@ class TestKnowledgePages:
         resp = await async_client.get("/api/entities/x/memories", params={"limit": 1000})
         assert resp.status_code == 422
 
-    def test_d3_is_the_old_dashboards_file_with_its_licence(self):
+    def test_d3_is_the_retired_dashboards_file_with_its_licence(self):
         import base64
 
-        from epimneme.dashboard import D3_SRI
-
+        # The SRI the retired dashboard pinned for its CDN copy of d3.
+        D3_SRI = "sha384-CjloA8y00+1SDAUkjs099PVfnY2KmDC2BZnws9kh8D/lX1s46w6EPhpXdqMfjK6i"
         body = (UI_DIR / "vendor" / "d3.min.js").read_bytes()
         assert body.startswith(b"// https://d3js.org v7.9.0")
         sri = "sha384-" + base64.b64encode(hashlib.sha384(body).digest()).decode()

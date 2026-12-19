@@ -170,7 +170,7 @@ Plus a knowledge graph of **entities** (files, modules, concepts) and **relation
 - **Dual auth** — Bearer tokens for agents/programmatic access, OAuth passthrough (`X-Forwarded-User`) for browsers behind a reverse proxy.
 - **Rate limited** — per-IP token bucket, honours `X-Forwarded-For`.
 - **Activity stream** — in-memory ring buffer + text log for auditing.
-- **Dashboard** — self-contained web UI for inspecting memories, entities, activity, and backups.
+- **Admin UI** (`/ui/`) — boards and threads, memories, projects, keys and key groups, file hand-offs, entities and graph, sessions, reflection, activity, backups and diagnostics; light and dark; nothing loaded from other hosts.
 
 ## Architecture
 

@@ -8,7 +8,6 @@ Three ways to access:
 
 from __future__ import annotations
 
-import secrets
 
 import json
 import logging
@@ -18,7 +17,7 @@ from typing import Any, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.fastmcp.server import Context
 from mcp.server.transport_security import TransportSecuritySettings
@@ -67,7 +66,6 @@ from epimneme.core.models import (
     CreateKeyGroupRequest,
     SetKeyGroupRequest,
 )
-from epimneme.dashboard import D3_SRI, DASHBOARD_HTML
 from epimneme import handoff as handoff_mod
 from epimneme.bulk_import import (
     import_project_files,
@@ -337,51 +335,20 @@ if not _MCP_AUTH_REQUIRED:
 app.add_middleware(MCPAuthMiddleware, enabled=_MCP_AUTH_REQUIRED)
 
 
-# ── Dashboard ────────────────────────────────────────────────────────────────
-
-
-# The dashboard is one HTML file with its script inline, so the policy admits
-# that one block by per-request nonce and nothing else: no 'unsafe-inline', so
-# an injected on* attribute or <script> does not run even if an escaping bug
-# lets it into the DOM. This is the second layer; escaping in the template is
-# the first. Inline style *attributes* are everywhere in the template and are
-# not a script vector, hence 'unsafe-inline' for styles only.
-_DASHBOARD_CSP = (
-    "default-src 'self'; "
-    "script-src 'nonce-{nonce}' https://cdn.jsdelivr.net; "
-    "style-src 'self' 'nonce-{nonce}' 'unsafe-inline'; "
-    "img-src 'self' data:; "
-    "font-src 'self'; "
-    "connect-src 'self'; "
-    "frame-ancestors 'none'; "
-    "base-uri 'none'; "
-    "form-action 'self'; "
-    "object-src 'none'"
-)
-_DASHBOARD_HEADERS_STATIC = {
-    "X-Content-Type-Options": "nosniff",
-    "X-Frame-Options": "DENY",
-    "Referrer-Policy": "same-origin",
-    "Cache-Control": "no-store",
-}
+# ── Web UI ───────────────────────────────────────────────────────────────────
 
 
 @app.get("/", include_in_schema=False)
 async def root_redirect():
-    from fastapi.responses import RedirectResponse
-    """The site opens the new UI; the old dashboard stays at /classic until
-    every page is ported."""
+    """The site opens the admin UI (epimneme/ui.py, docs/dashboard-v2.md)."""
     return RedirectResponse("/ui/", status_code=307)
 
 
 @app.get("/classic", include_in_schema=False)
-async def dashboard():
-    """Serve the old web dashboard (browser access via Traefik OAuth)."""
-    nonce = secrets.token_urlsafe(16)
-    body = DASHBOARD_HTML.replace("__CSP_NONCE__", nonce).replace("__D3_SRI__", D3_SRI)
-    headers = {**_DASHBOARD_HEADERS_STATIC,
-               "Content-Security-Policy": _DASHBOARD_CSP.format(nonce=nonce)}
-    return HTMLResponse(content=body, headers=headers)
+async def classic_redirect():
+    """The old dashboard was retired on 2026-12-18; old bookmarks land on
+    the new UI."""
+    return RedirectResponse("/ui/", status_code=308)
 
 
 # ── UI v2: admin ─────────────────────────────────────────────────────────────

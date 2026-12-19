@@ -3,7 +3,9 @@
 
 Status 2026-12-18: foundation and three pages (Overview, Boards, Memories) on branch
 `dashboard-v2`, merged and deployed the same day. `/` now redirects to `/ui/`; the old
-dashboard moved, unchanged, to `/classic` and stays until every page below is ported.
+dashboard moved to `/classic`. Every page was ported the same day and the old dashboard was
+retired (Aubrey, 2026-12-18): `/classic` now redirects to `/ui/`; its code is in git history
+(`templates/dashboard.html` before the retirement commit).
 
 ## What it is
 
@@ -101,7 +103,7 @@ Reflection, Diagnostics, Activity, Graph, Hand-offs, Owners.
 5. **Actions:** `await api(..., {method: 'POST'})`, then `toast('Done')`; on failure
    `toast(e.message, 'bad')`. Anything destructive goes through `confirmDialog` with the thing's
    name in the title.
-6. **Old code is reference, not source.** Read the tab in `templates/dashboard.html` for which
+6. **Old code is reference, not source.** Read the tab in `templates/dashboard.html` (git history, 35124a8) for which
    endpoints it calls and what it shows; write the template fresh with `html`. Do not carry
    over `innerHTML`, `esc()` or `data-*` click delegation.
 7. **Check it:** `pytest tests/test_ui.py`, then load the page in both themes, at 390 px wide,
@@ -207,7 +209,7 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   From name as "you"; `to:all` is not counted. There is no count badge in the sidebar yet (app.js
   has no badge support). The iMessage relay is still to come.
 
-Every page of the old dashboard now has a v2 page. `/classic` stays until Aubrey agrees to retire it.
+Every page of the old dashboard has a v2 page, and the old dashboard is retired (2026-12-18).
 
 Not done in this step: a Playwright suite in the repository (the pages were checked with
 Playwright by hand, from a scratch environment; the plan has it as an optional `browser`

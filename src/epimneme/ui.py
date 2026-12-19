@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: MIT
-"""The new admin UI (dashboard v2), served at /ui/ beside the old dashboard.
+"""The admin UI (dashboard v2), served at /ui/; / redirects here. The old
+dashboard it replaced was retired on 2026-12-18.
 
 Files live in ``static/ui``: a small HTML shell, ES modules, one stylesheet,
 a vendored Lit build and the IBM Plex fonts. There is no build step and

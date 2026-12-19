@@ -5,11 +5,9 @@ import { api, onAuthLost } from './api.js';
 import * as router from './router.js';
 import { chip, loading, errorState } from './ui.js';
 
-const OLD = '/classic';   // the old dashboard: it has no per-tab addresses
 
 // The sidebar. One entry per page:
 //   {id, label, keys, tag, load}  a page of this UI (see docs/dashboard-v2.md)
-//   {label, old: true}            still only in the old dashboard
 //   {label, soon: true}           not built anywhere yet
 const NAV = [
   ['Work', [
@@ -152,9 +150,6 @@ class EpApp extends LitElement {
       return html`<li><a href=${router.href(item.id)} aria-current=${cur ? 'page' : nothing}>${item.label}
         <span class="keys" aria-hidden="true">${item.keys}</span></a></li>`;
     }
-    if (item.old) {
-      return html`<li><a href=${OLD} title="Opens the old dashboard; pick the ${item.label} tab there">${item.label}${chip('old')}</a></li>`;
-    }
     return html`<li><span class="off">${item.label}${chip('coming')}</span></li>`;
   }
 
@@ -199,7 +194,6 @@ class EpApp extends LitElement {
             <input id="jump" name="q" class="in" type="search" placeholder="by meaning or keyword" autocomplete="off">
             <span class="chip mono" aria-hidden="true" title="Press / to search">/</span>
           </form>
-          <a href=${OLD}>Old dashboard</a>
           <button class="btn" type="button" @click=${this._toggleTheme}
             aria-label=${dark ? 'Switch to the light theme' : 'Switch to the dark theme'}>${dark ? 'Light theme' : 'Dark theme'}</button>
         </header>

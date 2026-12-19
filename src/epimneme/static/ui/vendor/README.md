@@ -9,7 +9,7 @@ own licence.
 |---|---|---|---|
 | `a511976d328c8565dd9afb7ced1bbece82b2b40078c6e2fa69967aefade265f5` | `vendor/lit-core.min.js` | Lit 3.3.1, the bundled core build (lit-html + LitElement), BSD-3-Clause | https://cdn.jsdelivr.net/gh/lit/dist@3.3.1/core/lit-core.min.js |
 | `45d31799d0db956cc3eb5469346abbd9b7025babc5ff29fab10d7095da992ef1` | `vendor/LICENSE-lit.txt` | Lit's licence | https://raw.githubusercontent.com/lit/lit/lit%403.3.1/LICENSE |
-| `f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539` | `vendor/d3.min.js` | d3 7.9.0, the bundled UMD build, ISC; the same file as the old dashboard's (its sha384 SRI matches `D3_SRI` in `dashboard.py`) | https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js |
+| `f2094bbf6141b359722c4fe454eb6c4b0f0e42cc10cc7af921fc158fceb86539` | `vendor/d3.min.js` | d3 7.9.0, the bundled UMD build, ISC; the same file the retired dashboard loaded from the CDN (`tests/test_ui.py` checks its sha384 against that dashboard's SRI) | https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js |
 | `3e6849627f74ff73c257a3ae1efb574015d94fc1035c05ec3c15805165efcbc4` | `vendor/LICENSE-d3.txt` | d3's licence | https://raw.githubusercontent.com/d3/d3/v7.9.0/LICENSE |
 | `b5ad7bd39f996144915f0ad9849a90183b27d8c28ad97ed98af5b1bebc51f6b1` | `fonts/IBMPlexSans-Regular-Latin1.woff2` | IBM Plex Sans 1.1.0, Latin-1 subset, OFL-1.1 | https://cdn.jsdelivr.net/npm/@ibm/plex-sans@1.1.0/fonts/split/woff2/IBMPlexSans-Regular-Latin1.woff2 |
 | `b5610af04d0d4b5a14a621d96d974b993e945a065db1a8861918f69ef9321934` | `fonts/IBMPlexSans-Medium-Latin1.woff2` | IBM Plex Sans 1.1.0, Latin-1 subset, OFL-1.1 | https://cdn.jsdelivr.net/npm/@ibm/plex-sans@1.1.0/fonts/split/woff2/IBMPlexSans-Medium-Latin1.woff2 |

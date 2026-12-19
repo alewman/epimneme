@@ -78,7 +78,7 @@ class TestHealth:
 class TestDashboard:
     @pytest.mark.asyncio
     async def test_dashboard_returns_html(self, async_client):
-        resp = await async_client.get("/classic")
+        resp = await async_client.get("/ui/")
         assert resp.status_code == 200
         assert "text/html" in resp.headers["content-type"]
 
