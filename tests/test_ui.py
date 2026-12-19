@@ -16,7 +16,7 @@ import pytest
 from epimneme.ui import UI_DIR
 
 REPO = Path(__file__).resolve().parent.parent
-PAGES = ("overview", "boards", "memories")
+PAGES = ("overview", "boards", "memories", "activity", "backups", "diagnostics", "waiting")
 
 
 class TestShell:
@@ -204,3 +204,59 @@ class TestRecentCarriesPinned:
         resp = await async_client.get("/api/memories/recent")
         assert resp.status_code == 200
         assert [m["pinned"] for m in resp.json()["memories"]] == [True, False]
+
+
+class TestOpsPages:
+    """Activity, Backups, Diagnostics and Waiting on you: the files and the server rules they rely on."""
+
+    OPS = ("activity", "backups", "diagnostics", "waiting")
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("path", ["/ui/activity?types=write,forget&project=emu", "/ui/backups?file=x.json",
+                                      "/ui/diagnostics", "/ui/waiting?project=emu"])
+    async def test_pages_serve_the_shell(self, async_client, path):
+        resp = await async_client.get(path)
+        assert resp.status_code == 200
+        assert "<ep-app>" in resp.text
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="Node not installed")
+    def test_page_modules_parse(self):
+        for page in self.OPS:
+            out = subprocess.run(["node", "--check", str(UI_DIR / "pages" / f"{page}.js")],
+                                 capture_output=True, text=True, timeout=60)
+            assert out.returncode == 0, (page, out.stderr)
+
+    def test_waiting_reuses_the_boards_reading(self):
+        text = (UI_DIR / "pages" / "waiting.js").read_text(encoding="utf-8")
+        assert "from '../boards-model.js'" in text and "from '../boards-data.js'" in text
+        assert "filterThreads" in text
+        # No second reading of the tags: threads come only from boards-model.
+        assert "buildThreads" not in text and "'to:'" not in text
+
+    def test_backup_actions_ask_first(self):
+        text = (UI_DIR / "pages" / "backups.js").read_text(encoding="utf-8")
+        for fn in ("async _restore(", "async _delete("):
+            body = text.split(fn, 1)[1].split("\n  }\n", 1)[0]
+            assert body.index("confirmDialog") < body.index("api("), fn
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("method,path", [
+        ("GET", "/api/admin/backups"),
+        ("POST", "/api/admin/backup"),
+        ("POST", "/api/admin/restore/epimneme_backup_x.json"),
+        ("DELETE", "/api/admin/backups/epimneme_backup_x.json"),
+        ("GET", "/api/admin/backups/epimneme_backup_x.json/download"),
+        ("GET", "/api/stats/detailed"),
+    ])
+    async def test_admin_routes_refuse_a_scoped_key(self, async_client, method, path):
+        from epimneme.auth import AuthContext, get_auth, require_admin
+        from epimneme.server import app
+
+        async def _agent():
+            return AuthContext(name="deepseek-pc", role="agent", projects=["emu"], source="api_key")
+
+        # conftest stubs require_admin out; drop the stub so the real check runs on the agent.
+        app.dependency_overrides.pop(require_admin, None)
+        app.dependency_overrides[get_auth] = _agent
+        resp = await async_client.request(method, path, json={"mode": "merge"} if method == "POST" else None)
+        assert resp.status_code == 403

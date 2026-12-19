@@ -149,9 +149,21 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
 - **A pin is not carried to a new version** when a memory is edited (server behaviour, seen while
   testing; not changed here).
 
+- **Activity** (ops pages) has no per-event agent: no emitter fills `agent`, so the column is
+  left out. Each refresh may reach a different worker's buffer (the image runs `--workers 4`); the page
+  says so. The old tab kept up to 500 events across polls with `since`; the new one shows the latest
+  200 per refresh.
+- **Diagnostics** cannot show worker count, per-worker uptime, database version or size, or the
+  embedding model's name: no endpoint reports them. The dedup counters are per worker since its
+  start. The old tab's advice lines (with hard-coded thresholds 0.92 and 0.80) were not carried over.
+- **Backups**: the retention limits applied after a new backup (`EPIMNEME_BACKUP_KEEP_LAST`/`_DAYS`)
+  are not exposed, so the page says older backups may be removed and names any that were.
+- **Waiting on you** treats `to:aubrey`, the sign-in name without its domain and the saved Boards
+  From name as "you"; `to:all` is not counted. There is no count badge in the sidebar yet (app.js
+  has no badge support). The iMessage relay is still to come.
+
 Not built: Projects, Entities, Graph, Sessions, Keys, Agents & groups, Hand-offs, Reflection,
-Activity, Backups, Diagnostics, Owners, and the "Waiting on you" queue. Backup and reflection
-buttons stay in the old dashboard until their pages exist.
+Owners. Reflection buttons stay in the old dashboard until its page exists.
 
 Not done in this step: a Playwright suite in the repository (the pages were checked with
 Playwright by hand, from a scratch environment; the plan has it as an optional `browser`

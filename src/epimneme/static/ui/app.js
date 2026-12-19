@@ -15,7 +15,7 @@ const NAV = [
   ['Work', [
     { id: 'overview', label: 'Overview', keys: 'g o', tag: 'ep-overview', load: () => import('./pages/overview.js') },
     { id: 'boards', label: 'Boards', keys: 'g b', tag: 'ep-boards', load: () => import('./pages/boards.js') },
-    { label: 'Waiting on you', soon: true },
+    { id: 'waiting', label: 'Waiting on you', keys: 'g w', tag: 'ep-waiting', load: () => import('./pages/waiting.js') },
   ]],
   ['Memory', [
     { id: 'memories', label: 'Memories', keys: 'g m', tag: 'ep-memories', load: () => import('./pages/memories.js') },
@@ -31,9 +31,9 @@ const NAV = [
   ]],
   ['System', [
     { label: 'Reflection', old: true },
-    { label: 'Activity', old: true },
-    { label: 'Backups', old: true },
-    { label: 'Diagnostics', old: true },
+    { id: 'activity', label: 'Activity', tag: 'ep-activity', load: () => import('./pages/activity.js') },
+    { id: 'backups', label: 'Backups', tag: 'ep-backups', load: () => import('./pages/backups.js') },
+    { id: 'diagnostics', label: 'Diagnostics', tag: 'ep-diagnostics', load: () => import('./pages/diagnostics.js') },
     { label: 'Owners', soon: true },
   ]],
 ];

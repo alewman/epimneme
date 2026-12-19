@@ -235,3 +235,8 @@ dialog.dlg .row { margin-top: 16px; justify-content: flex-end; }
 .toasts { position: fixed; right: 16px; bottom: 16px; z-index: 30; display: flex; flex-direction: column; gap: 8px; align-items: flex-end; }
 .toast { background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 6px; max-width: 420px; }
 .toast.bad { background: var(--bad); color: var(--surf); }
+
+/* ── ops pages ── */
+.ops-note { color: var(--ink2); }
+.ops-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(260px, 100%), 1fr)); gap: 16px; align-items: start; }
+.ops-errors { margin: 6px 0 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; }
