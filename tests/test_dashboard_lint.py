@@ -93,7 +93,7 @@ class TestEscaping:
 class TestCSP:
     @pytest.mark.asyncio
     async def test_dashboard_sends_nonce_csp(self, async_client):
-        resp = await async_client.get("/")
+        resp = await async_client.get("/classic")
         assert resp.status_code == 200
         csp = resp.headers["content-security-policy"]
         nonce = re.search(r"'nonce-([A-Za-z0-9_-]+)'", csp).group(1)
@@ -105,13 +105,13 @@ class TestCSP:
 
     @pytest.mark.asyncio
     async def test_nonce_is_per_request(self, async_client):
-        a = (await async_client.get("/")).headers["content-security-policy"]
-        b = (await async_client.get("/")).headers["content-security-policy"]
+        a = (await async_client.get("/classic")).headers["content-security-policy"]
+        b = (await async_client.get("/classic")).headers["content-security-policy"]
         assert a != b
 
     @pytest.mark.asyncio
     async def test_d3_is_pinned_with_integrity(self, async_client):
-        text = (await async_client.get("/")).text
+        text = (await async_client.get("/classic")).text
         tag = re.search(r'<script src="https://cdn.jsdelivr.net/npm/d3@[^"]+"[^>]*>', text).group(0)
         assert "@7." in tag and "@7/" not in tag, "d3 must be pinned to an exact version for SRI"
         assert re.search(r'integrity="sha384-[A-Za-z0-9+/=]{64}"', tag)

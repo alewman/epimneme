@@ -2,8 +2,8 @@
 # The admin UI, version 2 (`/ui/`)
 
 Status 2026-12-18: foundation and three pages (Overview, Boards, Memories) on branch
-`dashboard-v2`. Not merged, not deployed. The old dashboard at `/` is untouched and stays
-until every page below is ported.
+`dashboard-v2`, merged and deployed the same day. `/` now redirects to `/ui/`; the old
+dashboard moved, unchanged, to `/classic` and stays until every page below is ported.
 
 ## What it is
 

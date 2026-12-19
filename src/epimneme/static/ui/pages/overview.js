@@ -84,13 +84,13 @@ class EpOverview extends EpPage {
     return html`<section class="stats" aria-label="Totals">
       ${card('Memories', href('memories'), this._num(this.stats, (d) => d.total_memories),
         this._sub(this.stats, (d) => (d.detailed ? `${count(d.obsolete_memories)} obsolete kept` : `${count(d.total_vectors)} with vectors`)))}
-      ${card('Projects', '/', this._num(this.stats, (d) => d.total_projects),
+      ${card('Projects', '/classic', this._num(this.stats, (d) => d.total_projects),
         this._sub(this.boards, (d) => `${d.names.length} in log mode (boards)`))}
       ${card('Open threads', href('boards'), this._num(this.boards, (d) => d.open),
         this._sub(this.boards, (d) => (d.names.length ? `on ${d.names.join(', ')}` : 'no boards yet')))}
-      ${card('Keys', '/', this._num(this.keys, (d) => d.keys.length),
+      ${card('Keys', '/classic', this._num(this.keys, (d) => d.keys.length),
         this._sub(this.keys, (d) => `${d.keys.filter((k) => k.group_id).length} in ${d.groups.length} groups`))}
-      ${card('Entities', '/', this._num(this.stats, (d) => d.total_entities),
+      ${card('Entities', '/classic', this._num(this.stats, (d) => d.total_entities),
         this._sub(this.stats, (d) => (d.detailed ? `${count(d.total_sessions)} sessions` : '')))}
     </section>`;
   }
@@ -137,7 +137,7 @@ class EpOverview extends EpPage {
 
   _activity() {
     return html`<section class="card pane-main" aria-labelledby="ov-act">
-      <div class="card-head"><h2 id="ov-act">Recent activity</h2><a href="/">Full log in the old dashboard</a></div>
+      <div class="card-head"><h2 id="ov-act">Recent activity</h2><a href="/classic">Full log in the old dashboard</a></div>
       ${resourceView(this.activity, (d) => dataTable({
         label: 'Recent activity',
         empty: 'No activity since this server process started.',
@@ -187,7 +187,7 @@ class EpOverview extends EpPage {
       })}
       <div class="pairs"><div><span class="muted">Embeddings</span><span>${h.state === 'ok'
         ? (h.data.embeddings ? 'on' : 'off: keyword search only') : '…'}</span></div></div>
-      <p class="small muted">Back up and run reflection from the <a href="/">old dashboard</a> until those pages are ported.</p>
+      <p class="small muted">Back up and run reflection from the <a href="/classic">old dashboard</a> until those pages are ported.</p>
     </section>`;
   }
 

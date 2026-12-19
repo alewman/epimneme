@@ -5,7 +5,7 @@ import { api, onAuthLost } from './api.js';
 import * as router from './router.js';
 import { chip, loading, errorState } from './ui.js';
 
-const OLD = '/';   // the old dashboard: it has no per-tab addresses
+const OLD = '/classic';   // the old dashboard: it has no per-tab addresses
 
 // The sidebar. One entry per page:
 //   {id, label, keys, tag, load}  a page of this UI (see docs/dashboard-v2.md)

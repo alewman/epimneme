@@ -50,8 +50,14 @@ class TestShell:
         assert resp.headers["cache-control"] == "no-store"
 
     @pytest.mark.asyncio
+    async def test_root_opens_the_new_ui(self, async_client):
+        resp = await async_client.get("/", follow_redirects=False)
+        assert resp.status_code == 307
+        assert resp.headers["location"] == "/ui/"
+
+    @pytest.mark.asyncio
     async def test_old_dashboard_still_served(self, async_client):
-        resp = await async_client.get("/")
+        resp = await async_client.get("/classic")
         assert resp.status_code == 200
         assert "<ep-app>" not in resp.text
         assert "nonce-" in resp.headers["content-security-policy"]

@@ -367,8 +367,16 @@ _DASHBOARD_HEADERS_STATIC = {
 
 
 @app.get("/", include_in_schema=False)
+async def root_redirect():
+    from fastapi.responses import RedirectResponse
+    """The site opens the new UI; the old dashboard stays at /classic until
+    every page is ported."""
+    return RedirectResponse("/ui/", status_code=307)
+
+
+@app.get("/classic", include_in_schema=False)
 async def dashboard():
-    """Serve the web dashboard (browser access via Traefik OAuth)."""
+    """Serve the old web dashboard (browser access via Traefik OAuth)."""
     nonce = secrets.token_urlsafe(16)
     body = DASHBOARD_HTML.replace("__CSP_NONCE__", nonce).replace("__D3_SRI__", D3_SRI)
     headers = {**_DASHBOARD_HEADERS_STATIC,
