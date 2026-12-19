@@ -120,7 +120,20 @@ class EpGraph extends EpPage {
       .attr('viewBox', [0, 0, width, height])
       .attr('aria-hidden', 'true');       // the tables below say the same in text
     const g = svg.append('g');
-    svg.call(d3.zoom().scaleExtent([0.1, 8]).on('zoom', (e) => g.attr('transform', e.transform)));
+    let touched = false;   // once the reader pans or zooms, stop fitting the drawing for them
+    const zoom = d3.zoom().scaleExtent([0.1, 8]).on('zoom', (e) => {
+      if (e.sourceEvent) touched = true;
+      g.attr('transform', e.transform);
+    });
+    svg.call(zoom);
+    const fit = () => {
+      if (touched || !nodes.length) return;
+      const xs = nodes.map((n) => n.x); const ys = nodes.map((n) => n.y);
+      const x0 = Math.min(...xs) - 40; const x1 = Math.max(...xs) + 120;   // room for labels on the right
+      const y0 = Math.min(...ys) - 30; const y1 = Math.max(...ys) + 30;
+      const k = Math.min(2, width / (x1 - x0), height / (y1 - y0));
+      svg.call(zoom.transform, d3.zoomIdentity.translate((width - k * (x0 + x1)) / 2, (height - k * (y0 + y1)) / 2).scale(k));
+    };
 
     if (mode === 'entities') {
       svg.append('defs').append('marker')
@@ -148,7 +161,7 @@ class EpGraph extends EpPage {
       .attr('r', r)
       .on('click', (e, d) => { e.stopPropagation(); setQuery({ sel: this.query.sel === d.id ? '' : d.id }, { replace: true }); })
       .call(d3.drag()
-        .on('start', (e, d) => { if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
+        .on('start', (e, d) => { touched = true; if (!e.active) sim.alphaTarget(0.3).restart(); d.fx = d.x; d.fy = d.y; })
         .on('drag', (e, d) => { d.fx = e.x; d.fy = e.y; })
         .on('end', (e, d) => { if (!e.active) sim.alphaTarget(0); d.fx = null; d.fy = null; }));
     node.append('title').text((d) => `${d.name} (${d.kind})${d.weight ? `, ${d.weight} connections` : ''}`);
@@ -166,8 +179,9 @@ class EpGraph extends EpPage {
       sim.stop();
       sim.tick(300);
       place();
+      fit();
     } else {
-      sim.on('tick', place);
+      sim.on('tick', place).on('end', fit);
     }
     this._marks = { svg, node, link, label, links };
   }
