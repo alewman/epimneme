@@ -376,6 +376,13 @@ async def dashboard():
     return HTMLResponse(content=body, headers=headers)
 
 
+# The new UI (dashboard v2) at /ui/, beside the old one until every page is
+# ported. See epimneme/ui.py and docs/dashboard-v2.md.
+from epimneme.ui import register_ui
+
+register_ui(app)
+
+
 # ── Health Check (no auth) ───────────────────────────────────────────────────
 
 
@@ -1270,6 +1277,7 @@ async def api_recent_memories(
                 "version_of": m.version_of,
                 "created_at": m.created_at.isoformat() if m.created_at else None,
                 "written_by": m.written_by,
+                "pinned": m.pinned,
             }
             for m in memories
             if auth.can_access_project(_project_names.get(m.project_id) if m.project_id else None)
@@ -1392,6 +1400,21 @@ async def api_set_key_group(
     if not ok:
         return JSONResponse(status_code=404, content={"error": "key or group not found"})
     return {"key": name, "group": req.group}
+
+
+@app.get("/api/whoami")
+async def api_whoami(auth: AuthContext = Depends(get_auth)):
+    """Who the server takes the caller to be: the name it stamps on
+    ``written_by``, the role, and how the caller signed in. About the caller
+    only, so there is nothing to scope. The UI uses it to mark "you" on the
+    boards and to show what a reply will be recorded as."""
+    return {
+        "name": auth.name,
+        "role": auth.role,
+        "source": auth.source,
+        "group": auth.group_name,
+        "all_projects": auth.role == "admin" or "*" in auth.projects,
+    }
 
 
 @app.get("/api/groups/mine")

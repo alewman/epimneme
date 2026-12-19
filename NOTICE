@@ -22,6 +22,16 @@ Third-party components used at runtime (each under their own license):
   * httpx (BSD-3-Clause)           — https://github.com/encode/httpx
 
 -------------------------------------------------------------------------
+Third-party files shipped in this repository (the admin UI, src/epimneme/static/ui;
+sources and sha256 in src/epimneme/static/ui/vendor/README.md):
+
+  * Lit 3.3.1 (BSD-3-Clause), Copyright Google LLC — https://github.com/lit/lit
+      vendor/lit-core.min.js, licence in vendor/LICENSE-lit.txt
+  * IBM Plex Sans and IBM Plex Mono 1.1.0 (SIL Open Font License 1.1),
+    Copyright IBM Corp., Reserved Font Name "Plex" — https://github.com/IBM/plex
+      fonts/*.woff2, licence in fonts/LICENSE-IBM-Plex.txt
+
+-------------------------------------------------------------------------
 Benchmark datasets (not redistributed; fetched by benchmarks/download_data.sh):
 
   * LongMemEval — Xiao et al., 2024.  https://github.com/xiaowu0162/LongMemEval
