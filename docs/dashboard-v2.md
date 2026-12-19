@@ -131,6 +131,11 @@ server knows nothing of it. `boards-model.js` holds the reading:
   Needed because nothing else told the page what `written_by` a reply will get or which name
   is "you". About the caller only, so there is no project to scope.
 - `GET /api/memories/recent` rows now carry `pinned` (additive).
+- `GET /api/admin/group-grants` (admin): each of the owner's key groups with its project list.
+- `GET /api/admin/handoff/buckets`, `GET /api/admin/handoff/files?bucket=&project=`,
+  `POST /api/admin/handoff/url` (admin, GET links only): hand-offs by named bucket, for the
+  browser, which has no bucket of its own. A bucket must be mapped to one of the owner's live keys
+  or groups. The agent routes `/api/handoff/*` are unchanged.
 
 ## What is left
 
@@ -148,6 +153,24 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
 - **Activity** is one worker's in-memory buffer (said on the card); events carry no agent name.
 - **A pin is not carried to a new version** when a memory is edited (server behaviour, seen while
   testing; not changed here).
+- **Projects: memory counts and groups are admin-only.** Counts come from `/api/stats/detailed`
+  (`by_project`, memories not obsolete, matched by project name) and groups from the new
+  `GET /api/admin/group-grants`; a non-admin sees the list and switches without them. There is
+  no "last write" per project on the server, so the page shows when the project was created.
+- **Keys: cycling a key drops it from its group** (server: `cycle_api_key` deletes the row and
+  makes a new one, OBSERVED 2026-12-18). The page puts a grouped key back in its group straight
+  after; the server should keep `group_id` itself.
+- **Agents & groups: no "runs on" column and no group grant editing.** Nothing on the server
+  records which machine a key is on, and there is no route to change or delete a group's
+  project list or delete a group.
+- **Hand-offs: the browser has no bucket of its own** (the signed-in person is not in
+  `EPIMNEME_HANDOFF_KEY_BUCKETS`), so the page uses new admin-only routes under
+  `/api/admin/handoff/` that take a bucket by name, limited to buckets mapped to this owner's
+  keys or groups. Download links only; no upload. At most 1,000 files per bucket are listed. The
+  sha256 and announcing thread of a file are not shown (they live in board messages); "expires"
+  is upload time plus the store's 14-day rule, not read from the store.
+- **Owners: no endpoint lists owners.** The page says so and shows only the owner ids found on
+  the caller's own keys.
 
 - **Activity** (ops pages) has no per-event agent: no emitter fills `agent`, so the column is
   left out. Each refresh may reach a different worker's buffer (the image runs `--workers 4`); the page
@@ -162,8 +185,8 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   From name as "you"; `to:all` is not counted. There is no count badge in the sidebar yet (app.js
   has no badge support). The iMessage relay is still to come.
 
-Not built: Projects, Entities, Graph, Sessions, Keys, Agents & groups, Hand-offs, Reflection,
-Owners. Reflection buttons stay in the old dashboard until its page exists.
+Not built: Entities, Graph, Sessions, Reflection. Reflection buttons stay in the old dashboard
+until its page exists.
 
 Not done in this step: a Playwright suite in the repository (the pages were checked with
 Playwright by hand, from a scratch environment; the plan has it as an optional `browser`

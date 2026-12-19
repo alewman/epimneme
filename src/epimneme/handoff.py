@@ -197,17 +197,20 @@ def make_url(
     sha256: Optional[str] = None,
     expires_in: Optional[int] = None,
     now: Optional[_dt.datetime] = None,
+    bucket: Optional[str] = None,
 ) -> dict:
     """Build the presigned URL and what the caller must send with it.
 
-    The caller has already been checked against ``project``.
+    The caller has already been checked against ``project``. ``bucket``
+    names the bucket outright instead of resolving it from the key: only the
+    admin UI's routes pass it, and only a bucket listed in KEY_BUCKETS.
     """
     if not cfg.enabled:
         raise HandoffError("hand-off storage is not configured on this server", status=503)
     method = method.upper()
     if method not in ("PUT", "GET"):
         raise HandoffError("method must be PUT or GET")
-    bucket = bucket_for(cfg, key_name, group_name)
+    bucket = bucket or bucket_for(cfg, key_name, group_name)
     key = object_key(project, path)
     expires = _clamp_expires(expires_in)
     headers: dict[str, str] = {}
@@ -254,13 +257,22 @@ def list_files(cfg: HandoffConfig, *, key_name: str, project: str, prefix: str =
         check_path(prefix.rstrip("/"))
     if not project or "/" in project:
         raise HandoffError("project is required and may not contain '/'")
-    full_prefix = f"{project}/{prefix}"
+    files, truncated = list_objects(cfg, bucket=bucket, prefix=f"{project}/{prefix}",
+                                    limit=limit, timeout=timeout)
+    files = [{"path": f["key"][len(project) + 1:], **f} for f in files]
+    return {"bucket": bucket, "project": project, "files": files, "truncated": truncated}
+
+
+def list_objects(cfg: HandoffConfig, *, bucket: str, prefix: str = "", limit: int = 1000,
+                 timeout: float = 15.0) -> tuple[list[dict], bool]:
+    """Objects under ``prefix`` in ``bucket`` (no access check: callers do it).
+    Returns ``([{key, size, last_modified, etag}], truncated)``."""
     limit = max(1, min(int(limit), 1000))
     url = presign(
         method="GET", base_url=cfg.internal_url, bucket=bucket, key="",
         access_key_id=cfg.access_key_id, secret_access_key=cfg.secret_access_key,
         region=cfg.region, expires=60,
-        query={"list-type": "2", "prefix": full_prefix, "max-keys": str(limit)},
+        query={"list-type": "2", "prefix": prefix, "max-keys": str(limit)},
     )
     with urllib.request.urlopen(url, timeout=timeout) as r:
         root = ET.fromstring(r.read())
@@ -273,16 +285,14 @@ def list_files(cfg: HandoffConfig, *, key_name: str, project: str, prefix: str =
 
     files = []
     for c in root.findall(f"{pfx}Contents", ns):
-        k = _text(c, "Key") or ""
         files.append({
-            "path": k[len(project) + 1:],
-            "key": k,
+            "key": _text(c, "Key") or "",
             "size": int(_text(c, "Size") or 0),
             "last_modified": _text(c, "LastModified"),
             "etag": (_text(c, "ETag") or "").strip('"'),
         })
     truncated = (_text(root, "IsTruncated") or "false").lower() == "true"
-    return {"bucket": bucket, "project": project, "files": files, "truncated": truncated}
+    return files, truncated
 
 
 _config: Optional[HandoffConfig] = None
