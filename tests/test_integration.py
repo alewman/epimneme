@@ -576,6 +576,15 @@ class TestKeyGroups:
         assert info["projects"] == ["p"]
         assert info["group_id"] is None
 
+    async def test_cycled_key_keeps_its_group(self, store: PostgresStore):
+        await store.create_key_group("emu-agents", ["emu"])
+        await store.create_api_key(name="gaming-pc", role="agent", projects=[])
+        await store.set_api_key_group("gaming-pc", "emu-agents")
+        new_raw = await store.cycle_api_key("gaming-pc")
+        info = await store.validate_api_key(new_raw)
+        assert info["group_name"] == "emu-agents"
+        assert "emu" in info["projects"]
+
     async def test_leave_group_and_unknown_group(self, store: PostgresStore):
         await store.create_key_group("g", ["x"])
         raw = await store.create_api_key(name="k", role="agent", projects=[])

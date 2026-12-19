@@ -1794,7 +1794,7 @@ class PostgresStore:
         # Read current key metadata
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT role, projects, owner_id FROM api_keys "
+                "SELECT role, projects, owner_id, group_id FROM api_keys "
                 "WHERE name = %s AND revoked_at IS NULL",
                 (name,),
             )
@@ -1809,9 +1809,19 @@ class PostgresStore:
         async with self.pool.connection() as conn:
             await conn.execute("DELETE FROM api_keys WHERE name = %s", (name,))
             await conn.commit()
-        return await self.create_api_key(
+        raw = await self.create_api_key(
             name=name, role=role, projects=projects, owner_id=owner_id
         )
+        if row.get("group_id"):
+            # The new row keeps the old one's group, so a cycled key keeps
+            # its shared grant and hand-off bucket.
+            async with self.pool.connection() as conn:
+                await conn.execute(
+                    "UPDATE api_keys SET group_id = %s WHERE name = %s",
+                    (row["group_id"], name),
+                )
+                await conn.commit()
+        return raw
 
     # ── Key groups ───────────────────────────────────────────────────────
 

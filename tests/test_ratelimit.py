@@ -135,7 +135,7 @@ class TestASGICallPath:
         assert app.called
         assert app.seen_send is send, "non-http scopes must not be wrapped at all"
 
-    @pytest.mark.parametrize("path", ["/health", "/sse", "/messages/abc"])
+    @pytest.mark.parametrize("path", ["/health", "/sse", "/messages/abc", "/ui/static/app.js"])
     async def test_exempt_paths_pass_the_original_send(self, path):
         """The exempt early return is the path BaseHTTPMiddleware broke — SSE
         lives here, so the downstream app must get the raw send."""

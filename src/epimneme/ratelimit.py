@@ -33,7 +33,8 @@ RATE_LIMIT_BURST = int(os.environ.get("EPIMNEME_RATE_LIMIT_BURST", "30"))
 RATE_LIMIT_ENABLED = os.environ.get("EPIMNEME_RATE_LIMIT_ENABLED", "1") == "1"
 
 # Paths exempt from rate limiting (health checks, SSE streams)
-_EXEMPT_PREFIXES = ("/health", "/sse", "/messages")
+# /ui/static/ holds the UI's own files (no data); a page load fetches many at once.
+_EXEMPT_PREFIXES = ("/health", "/sse", "/messages", "/ui/static/")
 
 
 class _TokenBucket:
