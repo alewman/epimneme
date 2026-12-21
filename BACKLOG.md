@@ -132,8 +132,11 @@ Open, minor while the server has one owner (OBSERVED: 1 owner, 2026-12-18):
 - Hand-off object keys carry no owner id; two owners with a same-named project
   in one bucket would share files. Put the owner id in the key before a second
   owner exists.
-- Group endpoints match key and group names globally: `set_api_key_group`,
-  `list_key_groups` and `validate_api_key` do not check owner.
+- Group endpoints match key and group names globally: `validate_api_key` does not
+  check that a key's group has the key's owner. (Closed 2026-12-20 for
+  `set_api_key_group`, `list_key_groups` and the new group edit, rename and delete
+  routes, which act only inside the caller's owner. Group *names* are still unique
+  across owners, so one owner's name blocks another's.)
 - MCP read tools (`recall`, `project_status`, `entity_explore`,
   `project_set_log_mode`) claim a nonexistent project through
   `_mcp_enforce_project`; REST reads only enforce. A read can squat a name (for

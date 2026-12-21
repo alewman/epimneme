@@ -138,6 +138,22 @@ server knows nothing of it. `boards-model.js` holds the reading:
   `POST /api/admin/handoff/url` (admin, GET links only): hand-offs by named bucket, for the
   browser, which has no bucket of its own. A bucket must be mapped to one of the owner's live keys
   or groups. The agent routes `/api/handoff/*` are unchanged.
+- Agents and admin (2026-12-20), all admin-only and inside the caller's owner (another owner's
+  group, key or alias reads as not found):
+  - `GET /api/admin/groups/{name}`; `PUT /api/admin/groups/{name}/projects` `{projects}` (replace);
+    `PATCH /api/admin/groups/{name}/projects` `{add, remove}`; `PUT /api/admin/groups/{name}/name`
+    `{name}` (the answer carries `handoff_note` when `EPIMNEME_HANDOFF_KEY_BUCKETS` maps the old
+    name: the map is not changed); `DELETE /api/admin/groups/{name}` (409 with `members` while a
+    live key is in the group; revoked keys still pointing at it are taken out).
+    `list_key_groups` and `set_api_key_group` now check the owner too.
+  - `GET /api/admin/key-aliases`, `PUT /api/admin/key-aliases/{alias}` `{key}`,
+    `DELETE /api/admin/key-aliases/{alias}`: board names mapped to keys (`key_aliases`, one per
+    owner and name). A cycled key keeps its aliases. Overview reads them (`agents-model.js`).
+  - `PUT /api/admin/keys/{name}/runs-on` `{runs_on}`: an admin's note per key
+    (`api_keys.runs_on`, at most 120 characters, refused if it looks like a key or token). Kept
+    across a cycle; returned by `GET /api/admin/keys`.
+  - `GET /api/admin/owners`: the caller's own owner with counts, never the others (see Owners
+    below).
 
 ## What is left
 
@@ -150,8 +166,9 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   not its project, writer or pin, and cannot be changed: there is no `GET /api/memories/{id}`.
 - **Boards read at most 2,000 messages per board** (four calls of 500) and group them in the
   browser. A longer board needs a server-side thread index.
-- **Overview "Key last used"** matches a `to:` name to a key of exactly that name; `coordinator`
-  and `coordinator-emu` do not match. A name-to-key mapping belongs with Agents & groups.
+- **Overview "Key last used"** takes a `to:` name through the board-name mapping kept on Agents &
+  groups, else a key of exactly that name. Nothing is guessed: an unmapped `coordinator` is not
+  taken to be `coordinator-emu`; the cell offers "map it".
 - **Activity** is one worker's in-memory buffer (said on the card); events carry no agent name.
 - **A pin is not carried to a new version** when a memory is edited (server behaviour, seen while
 - **Sessions show the 50 most recent plus the open ones.** There is no call to list older
@@ -181,17 +198,25 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   (`by_project`, memories not obsolete, matched by project name) and groups from the new
   `GET /api/admin/group-grants`; a non-admin sees the list and switches without them. There is
   no "last write" per project on the server, so the page shows when the project was created.
-- **Agents & groups: no "runs on" column and no group grant editing.** Nothing on the server
-  records which machine a key is on, and there is no route to change or delete a group's
-  project list or delete a group.
+- **Agents & groups: "runs on" is a note an admin types,** not something the server observes;
+  it is edited in the key's panel on Keys. Group names are unique across the whole server, so a
+  rename to a name another owner holds is refused without saying whose it is. Renaming a group
+  does not change `EPIMNEME_HANDOFF_KEY_BUCKETS`; the page warns first when the group has a bucket.
 - **Hand-offs: the browser has no bucket of its own** (the signed-in person is not in
   `EPIMNEME_HANDOFF_KEY_BUCKETS`), so the page uses new admin-only routes under
   `/api/admin/handoff/` that take a bucket by name, limited to buckets mapped to this owner's
   keys or groups. Download links only; no upload. At most 1,000 files per bucket are listed. The
   sha256 and announcing thread of a file are not shown (they live in board messages); "expires"
   is upload time plus the store's 14-day rule, not read from the store.
-- **Owners: no endpoint lists owners.** The page says so and shows only the owner ids found on
-  the caller's own keys.
+- **Hand-offs: no upload from the browser.** A presigned PUT goes straight to the store's host,
+  and the page's policy is `connect-src 'self'`, so the browser refuses it. It would need both
+  the store's origin (`EPIMNEME_HANDOFF_PUBLIC_URL`) added to `connect-src` on `/ui/` responses
+  and a CORS rule on each bucket in Garage allowing `PUT` (and the preflight `OPTIONS`) from
+  the UI's origin with the `content-type` header. Neither was changed; Aubrey's call. The
+  alternative, the server relaying the bytes, gives up "the server never carries the bytes".
+- **Owners lists only your own owner,** with its counts (projects, memories not obsolete, keys,
+  live keys, groups). An admin's reach ends at its owner (`tenancy.py`), so the server does not
+  say which other owners exist or how many there are.
 
 - **Activity** (ops pages) has no per-event agent: no emitter fills `agent`, so the column is
   left out. Each refresh may reach a different worker's buffer (the image runs `--workers 4`); the page

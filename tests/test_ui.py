@@ -625,3 +625,15 @@ class TestAgentsAdminPages:
     async def test_policy_still_allows_this_server_only(self, async_client):
         resp = await async_client.get("/ui/agents")
         assert "connect-src 'self';" in resp.headers["content-security-policy"]
+
+    @pytest.mark.skipif(shutil.which("node") is None, reason="Node not installed")
+    def test_every_module_parses_as_a_module(self):
+        # `node --check file.js` exits 0 without checking a file that uses
+        # import/export (Node 22's module detection, OBSERVED 2026-12-20), so
+        # each file goes through stdin as a module, which is checked.
+        files = [f for f in UI_DIR.rglob("*.js") if "vendor" not in f.parts]
+        assert len(files) > 10
+        for f in files:
+            out = subprocess.run(["node", "--check", "--input-type=module"], input=f.read_text(encoding="utf-8"),
+                                 capture_output=True, text=True, timeout=60)
+            assert out.returncode == 0, (f.name, out.stderr)

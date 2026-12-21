@@ -176,7 +176,7 @@ class EpAgents extends EpPage {
   _renameForm(g) {
     return html`<form class="card-pad keys-form" aria-label=${`Rename group ${g.name}`} @submit=${(e) => this._rename(e, g)}>
       <div class="col tight"><label for=${`gr-${g.id}`} class="lbl">New name</label>
-        <input id=${`gr-${g.id}`} name="name" class="in mono" required autocomplete="off" pattern="[A-Za-z0-9._\-]{1,64}"
+        <input id=${`gr-${g.id}`} name="name" class="in mono" required autocomplete="off" pattern="[A-Za-z0-9._\\-]{1,64}"
           title="Letters, digits, '.', '_' and '-'" .value=${g.name}></div>
       <div class="row keys-wide"><button class="btn pri" type="submit" ?disabled=${this._busy}>Rename</button>
         <button class="btn" type="button" @click=${() => setQuery({ renamegroup: '' }, { replace: true })}>Cancel</button>
@@ -189,7 +189,7 @@ class EpAgents extends EpPage {
     const ok = await confirmDialog(names.length ? {
       title: `Take ${names.length} key${names.length === 1 ? '' : 's'} out of ${g.name} and delete it?`,
       body: `A group with keys in it cannot be deleted. ${names.join(', ')} will be taken out first: `
-        + 'each keeps only its own project list and loses the group's. Then the group is deleted. The projects are not touched.',
+        + 'each keeps only its own project list and loses the group\'s. Then the group is deleted. The projects are not touched.',
       confirmLabel: 'Take out and delete', danger: true,
     } : {
       title: `Delete group ${g.name}?`,
@@ -280,7 +280,7 @@ class EpAgents extends EpPage {
       })}
       <form class="card-pad keys-form" aria-label="Map a board name" @submit=${(e) => this._mapAlias(e, d)}>
         <div class="col tight"><label for="al-name" class="lbl">Board name</label>
-          <input id="al-name" name="alias" class="in mono" required autocomplete="off" pattern="[A-Za-z0-9._\-]{1,64}"
+          <input id="al-name" name="alias" class="in mono" required autocomplete="off" pattern="[A-Za-z0-9._\\-]{1,64}"
             title="Letters, digits, '.', '_' and '-'" placeholder="e.g. coordinator" .value=${q.alias || ''}></div>
         <div class="col tight"><label for="al-key" class="lbl">Key</label>
           <select id="al-key" name="key" class="in" required>
