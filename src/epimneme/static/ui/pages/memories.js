@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Memories: browse the most recent, or search; one memory opens in a drawer.
-// Address: /ui/memories?q=log+mode&project=emu&kind=fact&pinned=1&offset=50&id=<memory id>
+// Address: /ui/memories?q=log+mode&project=emu&all=1&kind=fact&pinned=1&offset=50&id=<memory id>
+// all=1 searches every project the key may read (with no project, search covers only the
+// memories in no project). pinned=1 filters on the server when browsing; a search has no
+// pinned filter on the server, so there it filters the page shown.
 import { html, nothing } from '../vendor/lit-core.min.js';
 import { api } from '../api.js';
 import { EpPage, Resource } from '../page.js';
@@ -9,7 +12,7 @@ import { chip, when, fullTime, truncate, dataTable, drawer, resourceView, errorS
 
 const KINDS = ['fact', 'decision', 'observation', 'procedure', 'pattern', 'preference', 'issue'];
 const PAGE = 50;
-const LIST_KEYS = ['q', 'project', 'kind', 'offset'];   // a change in these refetches; pinned and id do not
+const LIST_KEYS = ['q', 'project', 'all', 'kind', 'pinned', 'offset'];   // a change in these refetches; id does not
 
 class EpMemories extends EpPage {
   static properties = {
@@ -21,7 +24,7 @@ class EpMemories extends EpPage {
     super();
     this.projects = new Resource(this);   // [{id, name}]
     this.list = new Resource(this);       // {rows, hasMore, mode}
-    this.detail = new Resource(this);     // {versions}
+    this.detail = new Resource(this);     // {memory, versions}: GET /api/memories/{id} and its versions
     this._listKey = null;
     this._detailId = null;
     this._editing = false;
@@ -42,8 +45,16 @@ class EpMemories extends EpPage {
     if (id !== this._detailId) {
       this._detailId = id;
       this._editing = false;
-      if (id) this.detail.load(() => api(`/api/memories/${encodeURIComponent(id)}/versions`, { signal: this.signal }));
+      if (id) this._loadDetail(id);
     }
+  }
+
+  _loadDetail(id, quiet = false) {
+    const path = `/api/memories/${encodeURIComponent(id)}`;
+    return this.detail.load(async () => {
+      const [memory, v] = await Promise.all([api(path, { signal: this.signal }), api(`${path}/versions`, { signal: this.signal })]);
+      return { memory, versions: v.versions || [] };
+    }, { quiet });
   }
 
   _loadList(quiet = false) {
@@ -51,14 +62,22 @@ class EpMemories extends EpPage {
     const offset = Math.max(0, parseInt(q.offset || '0', 10) || 0);
     return this.list.load(async () => {
       if (q.q) {
+        const all = q.all && !q.project;
         const r = await api('/api/memories/search', { signal: this.signal,
-          params: { query: q.q, project: q.project, kind: q.kind, limit: PAGE, offset, update_access: false } });
+          params: { query: q.q, project: q.project, all_projects: all ? 'true' : '', kind: q.kind, limit: PAGE, offset, update_access: false } });
         return { mode: 'search', rows: r.results || [], hasMore: !!r.has_more, offset };
       }
       const r = await api('/api/memories/recent', { signal: this.signal,
-        params: { project: q.project, kind: q.kind, limit: PAGE, offset } });
+        params: { project: q.project, kind: q.kind, pinned: q.pinned ? 'true' : '', limit: PAGE, offset } });
       return { mode: 'recent', rows: r.memories || [], hasMore: (r.count ?? 0) >= PAGE, offset };
     }, { quiet });
+  }
+
+  // A row from a search over every project, and GET /api/memories/{id}, carry
+  // the project's name (null: no project); others carry only its id.
+  _projectOf(m) {
+    if ('project' in m) return m.project;
+    return this._projectName(m.project_id);
   }
 
   _projectName(id) {
@@ -85,8 +104,8 @@ class EpMemories extends EpPage {
         <input id="mq" name="q" class="in grow" type="search" .value=${q.q || ''} placeholder="Leave empty to browse the most recent">
         <button class="btn" type="submit">Search</button>
         <label for="mproj" class="lbl">Project</label>
-        <select id="mproj" class="in" @change=${(e) => setQuery({ project: e.target.value, offset: '', id: '' })}>
-          <option value="" ?selected=${!q.project}>${q.q ? 'memories in no project' : 'all projects'}</option>
+        <select id="mproj" class="in" @change=${(e) => setQuery({ project: e.target.value, all: '', offset: '', id: '' })}>
+          <option value="" ?selected=${!q.project}>${q.q ? (q.all ? 'every project' : 'memories in no project') : 'all projects'}</option>
           ${(this.projects.data || []).map((p) => html`<option value=${p.name} ?selected=${p.name === q.project}>${p.name}</option>`)}
           ${q.project && !(this.projects.data || []).some((p) => p.name === q.project) ? html`<option value=${q.project} selected>${q.project}</option>` : nothing}
         </select>
@@ -96,23 +115,29 @@ class EpMemories extends EpPage {
           ${['', ...KINDS].map((k) => html`<a class="btn" href=${href('memories', { ...q, kind: k, offset: '', id: '' })}
             aria-current=${k === kind ? 'true' : nothing}>${k || 'all'}</a>`)}
         </div>
-        <button class="btn" type="button" aria-pressed=${String(!!q.pinned)} title="Filters the rows on this page"
-          @click=${() => setQuery({ pinned: q.pinned ? '' : '1' }, { replace: true })}>Pinned only</button>
+        <button class="btn" type="button" aria-pressed=${String(!!q.pinned)}
+          title=${q.q ? 'A search filters the rows on this page' : 'Only pinned memories'}
+          @click=${() => setQuery({ pinned: q.pinned ? '' : '1', offset: '' }, { replace: true })}>Pinned only</button>
+        <button class="btn" type="button" aria-pressed=${String(!!(q.all && !q.project))}
+          title="Search every project you can read, not only the memories in no project"
+          @click=${() => setQuery({ all: q.all && !q.project ? '' : '1', project: '', offset: '', id: '' }, { replace: true })}>Search all projects</button>
       </div>
     </div>`;
   }
 
   _results(d) {
     const q = this.query;
-    const rows = q.pinned ? d.rows.filter((m) => m.pinned) : d.rows;
+    // Browsing filters pinned on the server; a search filters the page shown.
+    const pageFilter = q.pinned && d.mode === 'search';
+    const rows = pageFilter ? d.rows.filter((m) => m.pinned) : d.rows;
     const table = dataTable({
       label: 'Memories',
       rows,
       selected: (m) => m.id === q.id,
-      empty: d.rows.length ? 'No pinned memory among these rows. Pinned only filters the page shown, not the whole store.'
-        : (q.q ? (q.project ? 'Nothing matches that search. Try other words, or clear the filters.'
-          : 'Nothing matches among memories that belong to no project. Pick a project above to search inside it.')
-          : 'No memories here yet.'),
+      empty: d.rows.length ? 'No pinned memory among these search results. In a search, Pinned only filters the page shown.'
+        : (q.q ? (q.project || q.all ? 'Nothing matches that search. Try other words, or clear the filters.'
+          : 'Nothing matches among memories that belong to no project. Pick a project, or Search all projects.')
+          : (q.pinned ? 'No pinned memory here.' : 'No memories here yet.')),
       columns: [
         { label: 'Memory', cls: 'c-wide', cell: (m) => html`<div class="col tight">
           <a class="title" href=${href('memories', { ...q, id: m.id })} aria-expanded=${String(m.id === q.id)}>${truncate(m.subject || m.content, 160) || '(empty)'}</a>
@@ -123,7 +148,7 @@ class EpMemories extends EpPage {
           </div></div>` },
         { label: 'Kind', cell: (m) => m.kind },
         { label: 'Project', cell: (m) => {
-          const n = this._projectName(m.project_id);
+          const n = this._projectOf(m);
           return n ? html`<span class="mono">${n}</span>` : html`<span class="muted">${m.project_id ? 'unknown' : 'none'}</span>`;
         } },
         { label: 'Written by', cls: 'nowrap', cell: (m) => this._by(m) },
@@ -134,7 +159,7 @@ class EpMemories extends EpPage {
     const page = (delta) => href('memories', { ...q, offset: Math.max(0, d.offset + delta) || '', id: '' });
     return html`${table}
       <div class="card-foot">
-        <span>${rows.length} shown${q.pinned ? ` of ${d.rows.length} on this page` : ''}, from ${d.offset + 1}${d.mode === 'search' ? ', best match first' : ', newest first'}</span>
+        <span>${rows.length} shown${pageFilter ? ` of ${d.rows.length} on this page` : ''}, from ${d.offset + 1}${d.mode === 'search' ? ', best match first' : ', newest first'}</span>
         <span class="row tight">
           ${d.offset > 0 ? html`<a class="btn" href=${page(-PAGE)}>${d.mode === 'search' ? 'Previous' : 'Newer'}</a>` : nothing}
           ${d.hasMore ? html`<a class="btn" href=${page(PAGE)}>${d.mode === 'search' ? 'Next' : 'Older'}</a>` : nothing}
@@ -161,7 +186,7 @@ class EpMemories extends EpPage {
   _pin(m) {
     return this._act(async () => {
       await api(`/api/memories/${encodeURIComponent(m.id)}/${m.pinned ? 'unpin' : 'pin'}`, { method: 'POST' });
-      await this._loadList(true);
+      await Promise.all([this._loadList(true), this._loadDetail(m.id, true)]);
     }, m.pinned ? 'Unpinned' : 'Pinned');
   }
 
@@ -187,8 +212,9 @@ class EpMemories extends EpPage {
       const r = await api(`/api/memories/${encodeURIComponent(m.id)}`, { method: 'PUT', body: { content } });
       this._editing = false;
       await this._loadList(true);
-      // An edit makes a new version with a new id: follow it.
+      // An edit makes a new version with a new id (pin kept): follow it.
       if (r && r.id) setQuery({ id: r.id }, { replace: true });
+      else await this._loadDetail(m.id, true);
     }, 'Saved as a new version');
   }
 
@@ -196,40 +222,44 @@ class EpMemories extends EpPage {
     const id = this.query.id;
     if (!id) return nothing;
     const row = this.list.state === 'ok' ? this.list.data.rows.find((m) => m.id === id) : null;
-    const versions = this.detail.state === 'ok' ? (this.detail.data.versions || []) : [];
-    // Opened from a link, the memory may not be in the rows shown: the
-    // versions call still has its text, but not its project, writer or pin.
-    const fromVersions = versions.find((v) => v.id === id) || null;
-    const m = row || fromVersions;
+    // GET /api/memories/{id} is the memory as stored (project, writer, pin),
+    // whether or not it is among the rows listed. While it loads, a listed
+    // row stands in; nothing can be changed until it has arrived.
+    const full = this.detail.state === 'ok' ? this.detail.data.memory : null;
+    const m = full || row;
     const title = html`Memory <span class="mono muted">${id.slice(0, 8)}</span>`;
     if (!m) {
       return drawer({ id: 'md-title', title, onClose: this._close,
         body: this.detail.state === 'error' ? errorState(this.detail.error, () => this.detail.reload()) : loading('Reading the memory') });
     }
-    const project = row ? this._projectName(row.project_id) : null;
-    const actions = row ? html`
-      <button class="btn" type="button" aria-pressed=${String(!!row.pinned)} ?disabled=${this._busy} @click=${() => this._pin(row)}>${row.pinned ? 'Unpin' : 'Pin'}</button>
+    const project = this._projectOf(m);
+    const current = full && !full.obsolete;
+    const actions = current ? html`
+      <button class="btn" type="button" aria-pressed=${String(!!full.pinned)} ?disabled=${this._busy} @click=${() => this._pin(full)}>${full.pinned ? 'Unpin' : 'Pin'}</button>
       <button class="btn" type="button" aria-pressed=${String(this._editing)} ?disabled=${this._busy} @click=${() => { this._editing = !this._editing; }}>Edit</button>
-      <button class="btn danger" type="button" ?disabled=${this._busy} @click=${() => this._forget(row)}>Forget</button>` : nothing;
+      <button class="btn danger" type="button" ?disabled=${this._busy} @click=${() => this._forget(full)}>Forget</button>` : nothing;
     const body = html`
-      ${this._editing && row ? html`<form class="col" @submit=${(e) => this._saveEdit(e, row)}>
+      ${this._editing && current ? html`<form class="col" @submit=${(e) => this._saveEdit(e, full)}>
           <label for="med" class="lbl">Content</label>
-          <textarea id="med" name="content" class="in" rows="8" .value=${row.content} required></textarea>
+          <textarea id="med" name="content" class="in" rows="8" .value=${full.content} required></textarea>
           <div class="row"><button class="btn pri" type="submit" ?disabled=${this._busy}>Save as a new version</button>
             <button class="btn" type="button" @click=${() => { this._editing = false; }}>Cancel</button></div>
         </form>`
         : html`${m.subject ? html`<p class="strong">${m.subject}</p>` : nothing}<p class="pre">${m.content}</p>`}
+      ${full && full.obsolete ? html`<p class="row tight">${chip('obsolete', 'warn')}
+        <span class="muted">${full.current_id ? 'An older version, or forgotten.' : 'Forgotten, or replaced by another memory.'}</span>
+        ${full.current_id && full.current_id !== id ? html`<a href=${href('memories', { ...this.query, id: full.current_id })}>Open the current version</a>` : nothing}</p>` : nothing}
       <dl class="kv">
         <dt>Id</dt><dd class="mono">${m.id}</dd>
         <dt>Kind</dt><dd>${m.kind}</dd>
-        ${row ? html`<dt>Project</dt><dd>${project ? html`<a class="mono" href=${href('memories', { project })}>${project}</a>` : html`<span class="muted">none</span>`}</dd>
-          <dt>Written by</dt><dd>${this._by(row)} <span class="muted small">${row.written_by ? 'set by the server from the key' : ''}</span></dd>` : nothing}
+        <dt>Project</dt><dd>${project ? html`<a class="mono" href=${href('memories', { project })}>${project}</a>` : html`<span class="muted">none</span>`}</dd>
+        <dt>Written by</dt><dd>${this._by(m)} <span class="muted small">${m.written_by ? 'set by the server from the key' : ''}</span></dd>
+        <dt>Pinned</dt><dd>${m.pinned ? chip('pinned', 'acc') : html`<span class="muted">no</span>`}</dd>
         <dt>Confidence</dt><dd>${typeof m.confidence === 'number' ? m.confidence.toFixed(2) : 'not set'}</dd>
-        <dt>Version</dt><dd>${m.version ?? 1}</dd>
+        <dt>Version</dt><dd>${m.version ?? 1}${full && full.versions > 1 ? html` <span class="muted">of ${full.versions}</span>` : nothing}</dd>
         <dt>Created</dt><dd>${fullTime(m.created_at)}</dd>
         <dt>Tags</dt><dd class="row tight">${(m.tags || []).length ? m.tags.map((t) => chip(t, '', { mono: true, long: true })) : html`<span class="muted">none</span>`}</dd>
       </dl>
-      ${row ? nothing : html`<p class="muted small">Opened by id: it is not among the rows listed, so its project, writer and pin are not shown and it cannot be changed from here.</p>`}
       <div class="col">
         <h3 class="lbl">Versions</h3>
         ${resourceView(this.detail, (d) => (d.versions || []).length ? html`<ol class="versions">
@@ -248,8 +278,8 @@ class EpMemories extends EpPage {
     return html`<div class="page">
       <div class="row base">
         <h1>Memories</h1>
-        <span class="muted">${q.q ? 'Searching by meaning and keyword' : 'Browsing the most recent'}</span>
-        ${q.q && !q.project ? chip('Search covers one project at a time: with none picked, only memories in no project', 'warn', { long: true }) : nothing}
+        <span class="muted">${q.q ? `Searching by meaning and keyword ${q.project ? `in ${q.project}` : (q.all ? 'in every project you can read' : 'in memories with no project')}`
+          : 'Browsing the most recent'}</span>
       </div>
       ${this._filters()}
       <div class="split">

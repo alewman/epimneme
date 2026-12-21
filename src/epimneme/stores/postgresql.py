@@ -408,6 +408,11 @@ class PostgresStore:
         "No project" now means "every project I own" — the same rows on a
         single-tenant install, and the tenant boundary on any other.
         """
+        # UI v2 track A: a list of ids scopes to exactly those projects (an
+        # empty list matches nothing). Callers build it from the owner's own
+        # projects, so it never widens past the tenant.
+        if isinstance(project_id, (list, tuple)):
+            return f"{column} = ANY(%s)", [list(project_id)]
         if project_id:
             return f"{column} = %s", [project_id]
         return (
@@ -710,6 +715,46 @@ class PostgresStore:
             rows = await cur.fetchall()
         return [self._row_to_session(r) for r in rows]
 
+    # ── UI v2 track A: sessions list ──────────────────────────────────────
+
+    async def list_sessions(
+        self,
+        limit: int = 50,
+        offset: int = 0,
+        before: Optional[datetime] = None,
+        project_id: Optional[str] = None,
+    ) -> list[dict]:
+        """Sessions newest-started first, with their project's name, for the
+        admin Sessions page. Scoped to the served owner's projects (or one
+        project); with no project, sessions that have none (older rows) are
+        listed too, as ``/api/stats/detailed`` does. ``before`` keeps only
+        sessions started before that time."""
+        scope, params = self._project_scope(project_id, column="s.project_id")
+        if not project_id:
+            scope = f"({scope} OR s.project_id IS NULL)"
+        conditions = [scope]
+        if before is not None:
+            conditions.append("s.started_at < %s")
+            params.append(before)
+        params.extend([limit, offset])
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"""SELECT s.*, p.name AS project_name
+                    FROM sessions s
+                    LEFT JOIN projects p ON p.id = s.project_id
+                    WHERE {' AND '.join(conditions)}
+                    ORDER BY s.started_at DESC, s.id
+                    LIMIT %s OFFSET %s""",
+                params,
+            )
+            rows = await cur.fetchall()
+        out = []
+        for r in rows:
+            d = self._row_to_session(r).model_dump()
+            d["project_name"] = r.get("project_name")
+            out.append(d)
+        return out
+
     async def force_close_session(self, session_id: str, summary: Optional[str] = None) -> bool:
         """Force-close an open session. Returns True if found and closed."""
         now = datetime.now(timezone.utc)
@@ -882,6 +927,9 @@ class PostgresStore:
             retrieval_strength=original.retrieval_strength,
             access_count=original.access_count,
             last_accessed=original.last_accessed,
+            # A pin belongs to the memory, not to one wording of it: before
+            # this the new version came out unpinned (UI v2 track A).
+            pinned=original.pinned,
         )
 
         # Atomic: mark old as superseded, insert new, copy entity links
@@ -896,9 +944,9 @@ class PostgresStore:
                     confidence, supersedes, obsolete, tags, embedding,
                     version, version_of, simhash,
                     storage_strength, retrieval_strength, access_count, last_accessed,
-                    written_by, created_at, updated_at)
+                    written_by, created_at, updated_at, pinned)
                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s,
-                           %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                           %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (new_memory.id, new_memory.project_id, new_memory.session_id,
                  new_memory.kind.value, new_memory.content, new_memory.subject,
                  new_memory.confidence, new_memory.supersedes, new_memory.obsolete,
@@ -906,7 +954,8 @@ class PostgresStore:
                  new_memory.version, new_memory.version_of, new_memory.simhash,
                  new_memory.storage_strength, new_memory.retrieval_strength,
                  new_memory.access_count, new_memory.last_accessed,
-                 new_memory.written_by, new_memory.created_at, new_memory.updated_at),
+                 new_memory.written_by, new_memory.created_at, new_memory.updated_at,
+                 new_memory.pinned),
             )
             await conn.execute(
                 """INSERT INTO memory_entities (memory_id, entity_id, relation)
@@ -1506,6 +1555,7 @@ class PostgresStore:
         kind: Optional[EntityKind] = None,
         limit: int = 200,
         offset: int = 0,
+        name_contains: Optional[str] = None,
     ) -> list[Entity]:
         conditions: list[str] = []
         params: list = []
@@ -1515,6 +1565,11 @@ class PostgresStore:
         if kind:
             conditions.append("kind = %s")
             params.append(kind.value)
+        if name_contains:
+            # UI v2 track A: case-insensitive substring; strpos, not ILIKE,
+            # so % and _ in the text are matched literally.
+            conditions.append("strpos(lower(name), lower(%s)) > 0")
+            params.append(name_contains)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         params.extend([limit, offset])
         async with self.pool.connection() as conn:
@@ -1529,6 +1584,7 @@ class PostgresStore:
         self,
         project_id: Optional[str] = None,
         kind: Optional[EntityKind] = None,
+        name_contains: Optional[str] = None,
     ) -> int:
         """Return total count of entities matching filters."""
         conditions: list[str] = []
@@ -1539,6 +1595,9 @@ class PostgresStore:
         if kind:
             conditions.append("kind = %s")
             params.append(kind.value)
+        if name_contains:
+            conditions.append("strpos(lower(name), lower(%s)) > 0")
+            params.append(name_contains)
         where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
@@ -1957,6 +2016,7 @@ class PostgresStore:
         limit: int = 100,
         offset: int = 0,
         tags: Optional[list[str]] = None,
+        pinned: Optional[bool] = None,
     ) -> list[Memory]:
         """Get recent memories newest-first, with optional filters.
 
@@ -1982,6 +2042,9 @@ class PostgresStore:
         if tags:
             conditions.append("tags @> %s::jsonb")
             params.append(json.dumps(tags))
+        if pinned is not None:  # UI v2 track A
+            conditions.append("pinned = %s")
+            params.append(pinned)
         where = " AND ".join(conditions)
         params.extend([limit, offset])
         async with self.pool.connection() as conn:

@@ -11,7 +11,7 @@ import { chip, when, truncate, count, dataTable, drawer, resourceView, toast } f
 
 export const ENTITY_KINDS = ['project', 'file', 'module', 'concept', 'tool', 'person', 'library', 'config', 'command'];
 const PAGE = 200;
-const LIST_KEYS = ['project', 'kind', 'offset'];        // q filters the rows shown, without a fetch
+const LIST_KEYS = ['project', 'kind', 'q', 'offset'];   // q is a name search on the server
 
 class EpEntities extends EpPage {
   static properties = { _busy: { state: true }, _adding: { state: true } };
@@ -50,7 +50,7 @@ class EpEntities extends EpPage {
     const q = this.query;
     const offset = Math.max(0, parseInt(q.offset || '0', 10) || 0);
     return this.list.load(async () => ({ offset, ...(await api('/api/entities', { signal: this.signal,
-      params: { project: q.project, kind: q.kind, limit: PAGE, offset } })) }), { quiet });
+      params: { project: q.project, kind: q.kind, q: q.q, limit: PAGE, offset } })) }), { quiet });
   }
 
   _loadDetail() {
@@ -75,12 +75,12 @@ class EpEntities extends EpPage {
     const q = this.query;
     const submit = (e) => {
       e.preventDefault();
-      setQuery({ q: new FormData(e.target).get('q').trim() }, { replace: true });
+      setQuery({ q: new FormData(e.target).get('q').trim(), offset: '' }, { replace: true });
     };
     return html`<div class="card card-pad">
       <form class="row" role="search" @submit=${submit}>
         <label for="eq" class="lbl">Name</label>
-        <input id="eq" name="q" class="in grow" type="search" .value=${q.q || ''} placeholder="Part of a name: filters the page shown">
+        <input id="eq" name="q" class="in grow" type="search" .value=${q.q || ''} placeholder="Part of a name, any case">
         <button class="btn" type="submit">Filter</button>
         <label for="eproj" class="lbl">Project</label>
         <select id="eproj" class="in" @change=${(e) => setQuery({ project: e.target.value, offset: '' })}>
@@ -134,14 +134,13 @@ class EpEntities extends EpPage {
 
   _results(d) {
     const q = this.query;
-    const needle = (q.q || '').toLowerCase();
-    const rows = needle ? d.entities.filter((e) => e.name.toLowerCase().includes(needle)) : d.entities;
+    const rows = d.entities;
     const table = dataTable({
       label: 'Entities',
       rows,
       rowHeader: 0,
       selected: (e) => e.name === q.name && (this._projectName(e.project_id) || '') === (q.in || ''),
-      empty: d.entities.length ? 'No name on this page contains that text. The name filter covers the page shown; page on, or narrow by project or kind.'
+      empty: q.q ? 'No entity name contains that text. Try a shorter part, or clear the project and kind.'
         : (q.project || q.kind ? 'No entity matches these filters.' : 'No entities yet. Agents add them with track_entity, or as they remember things.'),
       columns: [
         { label: 'Name', cls: 'c-wide', cell: (e) => html`<a class="title mono" href=${this._entityHref(e.name, this._projectName(e.project_id))}
@@ -161,7 +160,7 @@ class EpEntities extends EpPage {
     const page = (delta) => href('entities', { ...q, offset: Math.max(0, d.offset + delta) || '', name: '', in: '' });
     return html`${table}
       <div class="card-foot">
-        <span>${rows.length} shown${needle ? ` of ${d.entities.length} on this page` : ''}; ${count(d.total)} in all, newest first</span>
+        <span>${rows.length} shown; ${count(d.total)} ${q.q ? 'match' : 'in all'}, newest first</span>
         <span class="row tight">
           ${d.offset > 0 ? html`<a class="btn" href=${page(-PAGE)}>Newer</a>` : nothing}
           ${d.offset + d.count < d.total ? html`<a class="btn" href=${page(PAGE)}>Older</a>` : nothing}

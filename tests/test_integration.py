@@ -713,3 +713,88 @@ class TestPurge:
         assert purged == 1
         assert await store.get_memory(m1.id) is not None
         assert await store.get_memory(m2.id) is None
+
+
+# ── UI v2 track A: the store side of the admin UI's memory/session gaps ─────
+
+
+class TestUITrackAStore:
+    async def test_pin_is_carried_to_a_new_version(self, store: PostgresStore):
+        m = await store.store_memory(Memory(kind=MemoryKind.FACT, content="pinned v1"))
+        assert await store.pin_memory(m.id)
+        v2 = await store.update_memory(m.id, content="pinned v2")
+        assert v2.pinned is True
+        assert (await store.get_memory(v2.id)).pinned is True
+        v3 = await store.update_memory(v2.id, content="pinned v3")
+        assert (await store.get_memory(v3.id)).pinned is True
+        # An unpinned memory stays unpinned.
+        u = await store.store_memory(Memory(kind=MemoryKind.FACT, content="plain v1"))
+        u2 = await store.update_memory(u.id, content="plain v2")
+        assert (await store.get_memory(u2.id)).pinned is False
+
+    async def test_recent_pinned_filter(self, store: PostgresStore):
+        a = await store.store_memory(Memory(kind=MemoryKind.FACT, content="a"))
+        b = await store.store_memory(Memory(kind=MemoryKind.FACT, content="b"))
+        await store.pin_memory(b.id)
+        assert {m.id for m in await store.get_recent_memories()} == {a.id, b.id}
+        assert [m.id for m in await store.get_recent_memories(pinned=True)] == [b.id]
+        assert [m.id for m in await store.get_recent_memories(pinned=False)] == [a.id]
+
+    async def test_entity_name_search_is_substring_and_case_blind(self, store: PostgresStore):
+        p = await store.create_project(Project(name="ent-q"))
+        for name in ("PyTest", "pytest-asyncio", "ruff", "100%_done"):
+            await store.track_entity(Entity(name=name, kind=EntityKind.TOOL, project_id=p.id))
+        names = {e.name for e in await store.list_entities(project_id=p.id, name_contains="pytest")}
+        assert names == {"PyTest", "pytest-asyncio"}
+        assert await store.count_entities(project_id=p.id, name_contains="PYTEST") == 2
+        # % and _ are text, not patterns.
+        assert {e.name for e in await store.list_entities(project_id=p.id, name_contains="%_")} == {"100%_done"}
+        assert await store.count_entities(project_id=p.id, name_contains="_") == 1
+        assert await store.count_entities(project_id=p.id) == 4
+
+    async def test_search_over_a_list_of_projects(self, store: PostgresStore):
+        p1 = await store.create_project(Project(name="ls-a"))
+        p2 = await store.create_project(Project(name="ls-b"))
+        p3 = await store.create_project(Project(name="ls-c"))
+        for p in (p1, p2, p3):
+            await store.store_memory(Memory(kind=MemoryKind.FACT, project_id=p.id,
+                                            content=f"zebra crossing in {p.name}"))
+        got = {r.memory.project_id for r in await store.search_fulltext("zebra", project_id=[p1.id, p3.id])}
+        assert got == {p1.id, p3.id}
+        assert await store.search_fulltext("zebra", project_id=[]) == []
+
+    async def test_list_sessions_pages_back_and_stays_in_the_owner(self, store: PostgresStore):
+        from datetime import timedelta
+
+        from epimneme.tenancy import current_owner, set_current_owner
+
+        mine = current_owner()
+        p = await store.create_project(Project(name="sess-list"))
+        base = _now() - timedelta(days=10)
+        ids = []
+        for i in range(5):
+            sid = _uid()
+            ids.append(sid)
+            await store.create_session(Session(id=sid, project_id=p.id, task=f"t{i}",
+                                               started_at=base + timedelta(hours=i)))
+        async with store.pool.connection() as c:
+            await c.execute("INSERT INTO owners (id, name) VALUES ('someone-else', 'someone-else') "
+                            "ON CONFLICT (id) DO NOTHING")
+            await c.commit()
+        set_current_owner("someone-else")
+        try:
+            theirs = await store.create_project(Project(name="sess-list"))
+            await store.create_session(Session(id=_uid(), project_id=theirs.id, task="theirs"))
+        finally:
+            set_current_owner(mine)
+
+        newest_first = list(reversed(ids))
+        page1 = await store.list_sessions(limit=2)
+        assert [s["id"] for s in page1] == newest_first[:2]
+        assert page1[0]["project_name"] == "sess-list"
+        page2 = await store.list_sessions(limit=2, offset=2)
+        assert [s["id"] for s in page2] == newest_first[2:4]
+        before = await store.list_sessions(limit=10, before=base + timedelta(hours=2))
+        assert [s["id"] for s in before] == [ids[1], ids[0]]
+        assert all(s["task"] != "theirs" for s in await store.list_sessions(limit=50))
+        assert len(await store.list_sessions(limit=50, project_id=p.id)) == 5

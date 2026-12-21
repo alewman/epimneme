@@ -686,6 +686,7 @@ async def api_recall(
     reference_date: Optional[str] = None,
     skip: Optional[str] = None,
     update_access: bool = True,
+    all_projects: bool = False,
     auth: AuthContext = Depends(get_auth),
 ):
     """Search memories with multi-signal RRF hybrid fusion.
@@ -695,8 +696,25 @@ async def api_recall(
     ingested corpus be queried once per configuration; `update_access=false`
     suppresses the decay/access writes so an earlier query cannot change the
     state a later one is scored under. Both default to normal behaviour.
+
+    `all_projects=true` (opt-in; the default with no project is still only
+    the memories in no project): search every project this key may read.
+    An admin or ``*`` key searches all of its owner's projects, including
+    the no-project memories; a scoped key searches its granted projects (its
+    own and its group's). Not with `project`, `deep` or `assemble`. Each
+    result then carries `project` (its name; null for no project).
     """
-    auth.enforce_project_access(project)
+    # ── UI v2 track A: cross-project search ──
+    search_ids: Optional[list[str]] = None
+    if all_projects:
+        if project:
+            raise HTTPException(status_code=400, detail="pass either project or all_projects, not both")
+        if deep or assemble:
+            raise HTTPException(status_code=400, detail="all_projects cannot be combined with deep or assemble")
+        readable = await _ui_readable_projects(auth)
+        search_ids = list(readable)
+    else:
+        auth.enforce_project_access(project)
     mgr = get_manager()
 
     skip_stages = [x.strip() for x in skip.split(",") if x.strip()] if skip else []
@@ -741,6 +759,7 @@ async def api_recall(
             query, project_name=project, kind=kind, tags=tag_list,
             limit=fetch_count, reference_date=reference_date, debug=debug_info,
             skip=skip_stages, update_access=update_access,
+            **({"project_ids": search_ids} if search_ids is not None else {}),
         )
 
     # has_more is judged before the id guard so a dropped repeat never hides
@@ -781,6 +800,9 @@ async def api_recall(
             for r in page
         ],
     }
+    if search_ids is not None:
+        for row in response["results"]:
+            row["project"] = readable.get(row["project_id"])
     if assembled_context is not None:
         response["assembled_context"] = assembled_context
     if debug_info:
@@ -1024,11 +1046,14 @@ async def api_list_entities(
     kind: Optional[str] = None,
     limit: int = Query(default=200, ge=1, le=1000),
     offset: int = Query(default=0, ge=0),
+    q: Optional[str] = Query(default=None, max_length=200),
     auth: AuthContext = Depends(get_auth),
 ):
     """List entities, optionally filtered by project and/or kind.
 
     Supports pagination via limit/offset.  Returns total count for UI paging.
+    `q` (UI v2 track A): keep only entities whose name contains it, case
+    ignored; `total` counts the matches.
     """
     auth.enforce_project_access(project)
     mgr = get_manager()
@@ -1041,11 +1066,14 @@ async def api_list_entities(
     from epimneme.core.models import EntityKind
 
     kind_enum = EntityKind(kind) if kind else None
+    name_q = (q or "").strip() or None
     entities = await mgr.store.list_entities(
         project_id=project_id, kind=kind_enum, limit=limit, offset=offset,
+        **({"name_contains": name_q} if name_q else {}),
     )
     total = await mgr.store.count_entities(
         project_id=project_id, kind=kind_enum,
+        **({"name_contains": name_q} if name_q else {}),
     )
     results = []
     for e in entities:
@@ -1352,6 +1380,7 @@ async def api_recent_memories(
         kind:    filter by memory kind
         since:   ISO timestamp — only memories created after this
         tags:    comma-separated; only memories carrying every one of them
+        pinned:  true/false — only pinned (or only unpinned) memories
     """
     mgr = get_manager()
     params = request.query_params
@@ -1361,6 +1390,15 @@ async def api_recent_memories(
     kind = params.get("kind") or None
     since = params.get("since") or None
     tag_list = [t.strip() for t in params.get("tags", "").split(",") if t.strip()] or None
+    # UI v2 track A: pinned filter. Absent or empty means no filter.
+    pinned_raw = (params.get("pinned") or "").strip().lower()
+    pinned: Optional[bool] = None
+    if pinned_raw in ("1", "true", "yes"):
+        pinned = True
+    elif pinned_raw in ("0", "false", "no"):
+        pinned = False
+    elif pinned_raw:
+        raise HTTPException(status_code=400, detail="pinned must be true or false")
 
     # Resolve project name → id
     project_id = None
@@ -1379,6 +1417,7 @@ async def api_recent_memories(
         limit=limit,
         offset=offset,
         tags=tag_list,
+        **({"pinned": pinned} if pinned is not None else {}),
     )
 
     # The per-row scope check needs project *names* — `can_access_project`
@@ -1414,6 +1453,154 @@ async def api_recent_memories(
         "limit": limit,
         "offset": offset,
     }
+
+
+# ── UI v2 track A: memories and sessions by id ───────────────────────────────
+# Registered here, after /api/memories/search and /api/memories/recent, so the
+# {memory_id} path cannot shadow them (FastAPI matches in registration order).
+
+
+async def _ui_readable_projects(auth: AuthContext) -> dict[str, Optional[str]]:
+    """``{project id: name}`` for every project of the caller's owner that
+    this key may read; the owner's no-project space maps to None and is
+    included only for admin and ``*`` keys (``can_access_project(None)``).
+    A scoped key's list already holds its group's projects."""
+    from epimneme.tenancy import GLOBAL_PROJECT_NAME
+    out: dict[str, Optional[str]] = {}
+    for p in await get_manager().store.list_projects(include_global=True):
+        if p.owner_id != auth.owner_id:
+            continue
+        if p.name == GLOBAL_PROJECT_NAME:
+            if auth.can_access_project(None):
+                out[p.id] = None
+        elif auth.can_access_project(p.name):
+            out[p.id] = p.name
+    return out
+
+
+def _ui_project_label(project) -> Optional[str]:
+    from epimneme.tenancy import GLOBAL_PROJECT_NAME
+    if project is None or project.name == GLOBAL_PROJECT_NAME:
+        return None
+    return project.name
+
+
+@app.get("/api/memories/{memory_id}")
+async def api_get_memory(
+    memory_id: str,
+    auth: AuthContext = Depends(get_auth),
+):
+    """One memory by id, with its project's name, writer, pin and where it
+    stands in its version chain (``versions``: how many; ``current_id``: the
+    version not obsolete, if any). Obsolete versions are returned too, marked
+    ``obsolete``. 404 for an id this key cannot read, as on every by-id route."""
+    m = await _authorized_memory(auth, memory_id)
+    mgr = get_manager()
+    project = await mgr.store.get_project_by_id(m.project_id)
+    chain = await mgr.get_memory_versions(memory_id)
+    current = [v for v in chain if not v.obsolete]
+    current.sort(key=lambda v: v.version, reverse=True)
+    return {
+        "id": m.id,
+        "kind": m.kind.value if hasattr(m.kind, "value") else m.kind,
+        "content": m.content,
+        "subject": m.subject,
+        "project_id": m.project_id,
+        "project": _ui_project_label(project),
+        "session_id": m.session_id,
+        "confidence": m.confidence,
+        "tags": m.tags,
+        "pinned": m.pinned,
+        "obsolete": m.obsolete,
+        "supersedes": m.supersedes,
+        "written_by": m.written_by,
+        "version": m.version,
+        "version_of": m.version_of,
+        "versions": len(chain) or 1,
+        "current_id": current[0].id if current else None,
+        "access_count": m.access_count,
+        "last_accessed": m.last_accessed.isoformat() if m.last_accessed else None,
+        "created_at": m.created_at.isoformat() if m.created_at else None,
+        "updated_at": m.updated_at.isoformat() if m.updated_at else None,
+    }
+
+
+def _ui_session_row(s: dict) -> dict:
+    def iso(v):
+        return v.isoformat() if hasattr(v, "isoformat") else v
+    return {
+        "id": s["id"],
+        "project_id": s.get("project_id"),
+        "project_name": s.get("project_name"),
+        "task": s.get("task"),
+        "started_at": iso(s.get("started_at")),
+        "ended_at": iso(s.get("ended_at")),
+        "summary": s.get("summary"),
+        "handoff": s.get("handoff"),
+        "session_ordinal": s.get("session_ordinal"),
+    }
+
+
+@app.get("/api/admin/sessions")
+async def api_ui_list_sessions(
+    limit: int = Query(default=50, ge=1, le=200),
+    offset: int = Query(default=0, ge=0),
+    before: Optional[str] = None,
+    project: Optional[str] = None,
+    auth: AuthContext = Depends(require_admin),
+):
+    """Sessions newest-started first, a page at a time (``offset``, or
+    ``before`` an ISO time). Admin-only, like ``/api/admin/sessions/open``.
+    ``has_more`` says whether an older page exists."""
+    from datetime import datetime as _dt
+    mgr = get_manager()
+    before_dt = None
+    if before:
+        try:
+            before_dt = _dt.fromisoformat(before.replace("Z", "+00:00"))
+        except ValueError:
+            raise HTTPException(status_code=400, detail="before must be an ISO time")
+    project_id = None
+    if project:
+        p = await mgr.store.get_project(project)
+        if p is None:
+            raise HTTPException(status_code=404, detail=f"project '{project}' not found")
+        project_id = p.id
+    rows = await mgr.store.list_sessions(
+        limit=limit + 1, offset=offset, before=before_dt, project_id=project_id)
+    from epimneme.tenancy import GLOBAL_PROJECT_NAME
+    out = [_ui_session_row(r) for r in rows[:limit]]
+    for r in out:
+        r["no_project"] = r["project_name"] in (None, GLOBAL_PROJECT_NAME)
+        if r["no_project"]:
+            r["project_name"] = None
+    return {"sessions": out, "count": len(out), "limit": limit, "offset": offset,
+            "has_more": len(rows) > limit}
+
+
+@app.get("/api/sessions/{session_id}")
+async def api_get_session(
+    session_id: str,
+    auth: AuthContext = Depends(get_auth),
+):
+    """One session by id, with its summary and hand-off. 404 unless the key
+    may read the session's project (a session with no project: admin and
+    ``*`` keys only), the same rule as ending one."""
+    mgr = get_manager()
+    session = await mgr.store.get_session_by_id(session_id)
+    if session is None:
+        raise HTTPException(status_code=404, detail="Session not found")
+    try:
+        await _require_session_access(auth, session_id)
+    except ValueError:
+        raise HTTPException(status_code=404, detail="Session not found") from None
+    project = (await mgr.store.get_project_by_id(session.project_id)
+               if session.project_id else None)
+    row = session.model_dump()
+    row["project_name"] = _ui_project_label(project)
+    out = _ui_session_row(row)
+    out["no_project"] = out["project_name"] is None
+    return out
 
 
 @app.get("/api/stats")

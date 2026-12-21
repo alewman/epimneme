@@ -728,6 +728,7 @@ class MemoryManager:
         debug: Optional[dict] = None,
         skip: Collection[str] = (),
         update_access: bool = True,
+        project_ids: Optional[list[str]] = None,
     ) -> list[MemoryResult]:
         """Search memories with multi-signal RRF hybrid fusion.
 
@@ -768,7 +769,13 @@ class MemoryManager:
         if unknown:
             raise ValueError(f"unknown recall stage(s) to skip: {sorted(unknown)}")
 
-        project_id = await self._resolve_project_id(project_name)
+        # `project_ids` (UI v2 track A, cross-project search): search exactly
+        # these projects instead of resolving `project_name`. The caller
+        # builds the list from projects the key may read; [] matches nothing.
+        if project_ids is not None:
+            project_id = list(project_ids)
+        else:
+            project_id = await self._resolve_project_id(project_name)
 
         kind_enum = MemoryKind(kind) if kind else None
 

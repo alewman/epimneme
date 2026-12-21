@@ -575,3 +575,183 @@ class TestEntityNamesWithSlash:
         names = [r.path for r in app.routes if getattr(r, "path", "").endswith("/" + suffix)
                  and r.path.startswith("/api/entities/")]
         assert names == ["/api/entities/{entity_name:path}/" + suffix]
+
+
+class TestTrackAMemoriesAndSessions:
+    """UI v2 track A: memory and session by id, cross-project search, the
+    pinned and entity-name filters, and the sessions list."""
+
+    @staticmethod
+    def _as_agent(projects, role="agent"):
+        from epimneme.auth import AuthContext, get_auth, require_admin
+        from epimneme.server import app
+
+        async def _agent():
+            return AuthContext(name="deepseek-pc", role=role, projects=projects, source="api_key")
+
+        app.dependency_overrides[get_auth] = _agent
+        if role != "admin":
+            async def _refuse():
+                from fastapi import HTTPException
+                raise HTTPException(status_code=403, detail="Admin access required")
+            app.dependency_overrides[require_admin] = _refuse
+
+    @staticmethod
+    def _projects(mock_store, *projects):
+        by_id = {p.id: p for p in projects}
+        mock_store.list_projects = AsyncMock(return_value=list(projects))
+        mock_store.get_project_by_id = AsyncMock(side_effect=lambda pid: by_id.get(pid))
+        mock_store.get_project = AsyncMock(side_effect=lambda n: next((p for p in projects if p.name == n), None))
+
+    # ── GET /api/memories/{id} ──
+
+    @pytest.mark.asyncio
+    async def test_memory_by_id_has_project_writer_pin_and_versions(self, async_client, mock_store):
+        from epimneme.core.models import Memory, Project
+
+        emu = Project(name="emu")
+        self._projects(mock_store, emu)
+        v1 = Memory(content="old", kind="fact", project_id=emu.id, obsolete=True)
+        v2 = Memory(content="new", kind="fact", project_id=emu.id, pinned=True, version=2,
+                    version_of=v1.id, written_by="coordinator")
+        mock_store.get_memory = AsyncMock(side_effect=lambda mid: {v1.id: v1, v2.id: v2}.get(mid))
+        mock_store.get_memory_versions = AsyncMock(return_value=[v1, v2])
+        resp = await async_client.get(f"/api/memories/{v1.id}")
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["project"] == "emu" and d["obsolete"] is True
+        assert d["versions"] == 2 and d["current_id"] == v2.id
+        d = (await async_client.get(f"/api/memories/{v2.id}")).json()
+        assert d["pinned"] is True and d["written_by"] == "coordinator" and d["version_of"] == v1.id
+
+    @pytest.mark.asyncio
+    async def test_memory_by_id_hidden_from_a_key_without_its_project(self, async_client, mock_store):
+        from epimneme.core.models import Memory, Project
+
+        secret = Project(name="secret")
+        self._projects(mock_store, secret)
+        m = Memory(content="classified", kind="fact", project_id=secret.id)
+        mock_store.get_memory = AsyncMock(return_value=m)
+        mock_store.get_memory_versions = AsyncMock(return_value=[m])
+        self._as_agent(["emu"])
+        resp = await async_client.get(f"/api/memories/{m.id}")
+        assert resp.status_code == 404
+        assert "classified" not in resp.text
+        # Another owner's project: 404 even for an admin of this owner.
+        other = Project(name="emu", owner_id="someone-else")
+        self._projects(mock_store, other)
+        m.project_id = other.id
+        self._as_agent(["*"], role="admin")
+        assert (await async_client.get(f"/api/memories/{m.id}")).status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_by_id_route_does_not_shadow_search_or_recent(self, async_client, mock_store):
+        mock_store.get_recent_memories = AsyncMock(return_value=[])
+        assert (await async_client.get("/api/memories/recent")).json()["memories"] == []
+        assert "results" in (await async_client.get("/api/memories/search", params={"query": "x"})).json()
+        mock_store.get_memory.assert_not_called()
+
+    # ── /api/memories/search?all_projects=true ──
+
+    @pytest.mark.asyncio
+    async def test_default_search_still_only_no_project(self, async_client, mock_store):
+        from epimneme.tenancy import DEFAULT_OWNER_ID, global_project_id
+
+        resp = await async_client.get("/api/memories/search", params={"query": "zebra"})
+        assert resp.status_code == 200
+        assert mock_store.search_fulltext.call_args.kwargs["project_id"] == global_project_id(DEFAULT_OWNER_ID)
+
+    @pytest.mark.asyncio
+    async def test_all_projects_for_admin_is_every_project_of_the_owner(self, async_client, mock_store):
+        from epimneme.core.models import Memory, MemoryResult, Project
+        from epimneme.tenancy import GLOBAL_PROJECT_NAME
+
+        emu, saturn = Project(name="emu"), Project(name="saturn")
+        glob = Project(name=GLOBAL_PROJECT_NAME)
+        theirs = Project(name="x", owner_id="someone-else")
+        self._projects(mock_store, emu, saturn, glob, theirs)
+        hit = Memory(content="zebra", kind="fact", project_id=saturn.id)
+        mock_store.search_fulltext.return_value = [MemoryResult(memory=hit, score=1.0, source="fulltext")]
+        resp = await async_client.get("/api/memories/search", params={"query": "zebra", "all_projects": "true"})
+        assert resp.status_code == 200
+        assert set(mock_store.search_fulltext.call_args.kwargs["project_id"]) == {emu.id, saturn.id, glob.id}
+        assert resp.json()["results"][0]["project"] == "saturn"
+
+    @pytest.mark.asyncio
+    async def test_all_projects_for_scoped_key_is_its_grants_only(self, async_client, mock_store):
+        from epimneme.core.models import Project
+        from epimneme.tenancy import GLOBAL_PROJECT_NAME
+
+        emu, saturn, grp = Project(name="emu"), Project(name="saturn"), Project(name="group-proj")
+        self._projects(mock_store, emu, saturn, grp, Project(name=GLOBAL_PROJECT_NAME))
+        self._as_agent(["emu", "group-proj"])   # a group's projects are merged into the key's list
+        resp = await async_client.get("/api/memories/search", params={"query": "zebra", "all_projects": "1"})
+        assert resp.status_code == 200
+        assert set(mock_store.search_fulltext.call_args.kwargs["project_id"]) == {emu.id, grp.id}
+
+    @pytest.mark.asyncio
+    async def test_all_projects_refuses_project_deep_and_assemble(self, async_client):
+        for extra in ({"project": "emu"}, {"deep": "true"}, {"assemble": "true"}):
+            resp = await async_client.get("/api/memories/search",
+                                          params={"query": "z", "all_projects": "true", **extra})
+            assert resp.status_code == 400, extra
+
+    # ── recent?pinned, entities?q ──
+
+    @pytest.mark.asyncio
+    async def test_recent_pinned_filter_reaches_the_store(self, async_client, mock_store):
+        mock_store.get_recent_memories = AsyncMock(return_value=[])
+        await async_client.get("/api/memories/recent", params={"pinned": "true"})
+        assert mock_store.get_recent_memories.call_args.kwargs["pinned"] is True
+        await async_client.get("/api/memories/recent")
+        assert "pinned" not in mock_store.get_recent_memories.call_args.kwargs
+        assert (await async_client.get("/api/memories/recent", params={"pinned": "maybe"})).status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_entities_q_reaches_list_and_count(self, async_client, mock_store):
+        resp = await async_client.get("/api/entities", params={"q": " PyTest "})
+        assert resp.status_code == 200
+        assert mock_store.list_entities.call_args.kwargs["name_contains"] == "PyTest"
+        assert mock_store.count_entities.call_args.kwargs["name_contains"] == "PyTest"
+
+    # ── sessions ──
+
+    @pytest.mark.asyncio
+    async def test_sessions_list_is_admin_only_and_pages(self, async_client, mock_store):
+        from datetime import datetime, timezone
+
+        t = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        rows = [{"id": f"s{i}", "project_id": None, "project_name": "emu", "task": "t",
+                 "started_at": t, "ended_at": None, "summary": None, "handoff": None} for i in range(3)]
+        mock_store.list_sessions = AsyncMock(return_value=rows)
+        resp = await async_client.get("/api/admin/sessions", params={"limit": 2, "offset": 4,
+                                                                     "before": "2026-12-02T00:00:00Z"})
+        assert resp.status_code == 200
+        d = resp.json()
+        assert [s["id"] for s in d["sessions"]] == ["s0", "s1"] and d["has_more"] is True
+        kw = mock_store.list_sessions.call_args.kwargs
+        assert kw["limit"] == 3 and kw["offset"] == 4 and kw["before"].day == 2
+        assert (await async_client.get("/api/admin/sessions", params={"before": "soon"})).status_code == 400
+        self._as_agent(["emu"])
+        assert (await async_client.get("/api/admin/sessions")).status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_session_by_id_needs_its_project(self, async_client, mock_store):
+        from epimneme.core.models import Project, Session
+
+        emu, secret = Project(name="emu"), Project(name="secret")
+        self._projects(mock_store, emu, secret)
+        s = Session(project_id=emu.id, task="port the page", summary="done", handoff="next: tests")
+        mock_store.get_session_by_id = AsyncMock(return_value=s)
+        d = (await async_client.get(f"/api/sessions/{s.id}")).json()
+        assert d["project_name"] == "emu" and d["handoff"] == "next: tests"
+        self._as_agent(["emu"])
+        assert (await async_client.get(f"/api/sessions/{s.id}")).status_code == 200
+        s.project_id = secret.id
+        resp = await async_client.get(f"/api/sessions/{s.id}")
+        assert resp.status_code == 404 and "port the page" not in resp.text
+        s.project_id = None   # no project: admin and "*" keys only
+        assert (await async_client.get(f"/api/sessions/{s.id}")).status_code == 404
+        mock_store.get_session_by_id = AsyncMock(return_value=None)
+        self._as_agent(["*"], role="admin")
+        assert (await async_client.get("/api/sessions/nope")).status_code == 404
