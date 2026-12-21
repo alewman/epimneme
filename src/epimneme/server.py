@@ -457,6 +457,220 @@ async def api_ui_handoff_url(req: _UIHandoffLinkRequest, auth: AuthContext = Dep
     return out
 
 
+# ── UI v2: agents and admin ──────────────────────────────────────────────────
+# Group editing, key aliases (board name -> key), the "runs on" note and the
+# owner summary, for the Agents & groups, Keys, Overview and Owners pages.
+# Admin-only (require_admin), and every store call acts inside the caller's
+# owner (current_owner(), bound by get_auth): another owner's group, key or
+# alias reads as not found. Agent routes are unchanged.
+
+import re as _ui_re
+
+from epimneme.tenancy import is_reserved_project_name as _ui_reserved
+
+_UI_NAME_RE = _ui_re.compile(r"[A-Za-z0-9._\-]{1,64}")
+# A runs-on note is a few words ("gaming-pc, WSL"). A long unbroken token or
+# a key's prefix is refused: it is shown on every admin page, never a secret.
+_UI_SECRETISH_RE = _ui_re.compile(r"engram_|[A-Za-z0-9+/=_\-]{32,}")
+_UI_RUNS_ON_MAX = 120
+
+
+def _ui_check_name(value: str, what: str) -> str:
+    if not _UI_NAME_RE.fullmatch(value or ""):
+        raise HTTPException(status_code=400,
+                            detail=f"{what} must be 1-64 letters, digits, '.', '_' or '-'")
+    return value
+
+
+def _ui_check_projects(projects: list[str]) -> list[str]:
+    if len(projects) > 500:
+        raise HTTPException(status_code=400, detail="at most 500 projects per change")
+    out = []
+    for p in projects:
+        p = (p or "").strip()
+        if p == "*":
+            raise HTTPException(status_code=400, detail="a group cannot hold the '*' wildcard")
+        if _ui_reserved(p) or len(p) > 200 or any(c.isspace() for c in p):
+            raise HTTPException(status_code=400, detail=f"'{p}' is not a project name a group can hold")
+        out.append(p)
+    return out
+
+
+async def _ui_group_or_404(name: str) -> dict:
+    g = await get_manager().store.get_key_group(name)
+    if not g:
+        raise HTTPException(status_code=404, detail=f"no group '{name}'")
+    return g
+
+
+def _ui_group_out(g: dict) -> dict:
+    return {"name": g["name"], "projects": g["projects"], "members": g["members"],
+            "revoked_members": g["revoked_members"],
+            "created_at": g["created_at"].isoformat() if g.get("created_at") else None}
+
+
+class _UIGroupProjectsReplace(_UIBaseModel):
+    projects: list[str]
+
+
+class _UIGroupProjectsEdit(_UIBaseModel):
+    add: list[str] = []
+    remove: list[str] = []
+
+
+class _UIGroupRename(_UIBaseModel):
+    name: str
+
+
+class _UIRunsOn(_UIBaseModel):
+    runs_on: Optional[str] = None
+
+
+class _UIAliasSet(_UIBaseModel):
+    key: str
+
+
+@app.get("/api/admin/groups/{name}")
+async def api_ui_group(name: str, auth: AuthContext = Depends(require_admin)):
+    """One group of the caller's owner: its project list and its members
+    (live and revoked)."""
+    return _ui_group_out(await _ui_group_or_404(name))
+
+
+@app.put("/api/admin/groups/{name}/projects")
+async def api_ui_group_projects_replace(
+    name: str, req: _UIGroupProjectsReplace, auth: AuthContext = Depends(require_admin)):
+    """Replace a group's project list. Members lose any project dropped from
+    it unless their own list holds it."""
+    projects = _ui_check_projects(req.projects)
+    new = await get_manager().store.edit_key_group_projects(name, replace=projects)
+    if new is None:
+        raise HTTPException(status_code=404, detail=f"no group '{name}'")
+    logger.info(f"Admin '{auth.name}' set group '{name}' projects: {new}")
+    return {"name": name, "projects": new}
+
+
+@app.patch("/api/admin/groups/{name}/projects")
+async def api_ui_group_projects_edit(
+    name: str, req: _UIGroupProjectsEdit, auth: AuthContext = Depends(require_admin)):
+    """Add projects to a group and/or remove them (``{"add": [...],
+    "remove": [...]}``), in one step."""
+    add = _ui_check_projects(req.add)
+    remove = [p.strip() for p in req.remove][:500]
+    new = await get_manager().store.edit_key_group_projects(name, add=add, remove=remove)
+    if new is None:
+        raise HTTPException(status_code=404, detail=f"no group '{name}'")
+    logger.info(f"Admin '{auth.name}' edited group '{name}': +{add} -{remove}")
+    return {"name": name, "projects": new}
+
+
+@app.put("/api/admin/groups/{name}/name")
+async def api_ui_group_rename(name: str, req: _UIGroupRename, auth: AuthContext = Depends(require_admin)):
+    """Rename a group. Members keep their grant (they hold the group by id).
+    A hand-off bucket mapped to the old name in EPIMNEME_HANDOFF_KEY_BUCKETS
+    is not carried over: the answer says so, and the map is the operator's
+    to change."""
+    new_name = _ui_check_name(req.name.strip(), "group name")
+    if new_name == name:
+        return {"name": name, "renamed": False}
+    ok = await get_manager().store.rename_key_group(name, new_name)
+    if ok is None:
+        raise HTTPException(status_code=404, detail=f"no group '{name}'")
+    if ok is False:
+        raise HTTPException(status_code=409, detail=f"the name '{new_name}' is taken")
+    out: dict[str, Any] = {"name": new_name, "renamed": True, "old_name": name}
+    buckets = handoff_mod.get_config().key_buckets
+    if name in buckets and new_name not in buckets:
+        out["handoff_note"] = (f"bucket '{buckets[name]}' is mapped to the old name '{name}' in "
+                               f"EPIMNEME_HANDOFF_KEY_BUCKETS; members without their own entry "
+                               f"have no hand-off bucket until the map names '{new_name}'")
+    logger.info(f"Admin '{auth.name}' renamed group '{name}' to '{new_name}'")
+    return out
+
+
+@app.delete("/api/admin/groups/{name}")
+async def api_ui_group_delete(name: str, auth: AuthContext = Depends(require_admin)):
+    """Delete a group. Refused (409) while a live key is in it; the answer
+    names those keys in ``members``. Revoked keys still pointing at it are
+    taken out. Projects are not touched: only the shared grant goes."""
+    r = await get_manager().store.delete_key_group(name)
+    if r is None:
+        raise HTTPException(status_code=404, detail=f"no group '{name}'")
+    if not r["deleted"]:
+        return JSONResponse(status_code=409, content={
+            "detail": f"group '{name}' still holds {len(r['members'])} live key(s): "
+                      f"{', '.join(r['members'])}. Take them out of the group first.",
+            "members": r["members"]})
+    logger.info(f"Admin '{auth.name}' deleted group '{name}'")
+    return {"name": name, "deleted": True, "revoked_members_taken_out": r["revoked_members"]}
+
+
+@app.put("/api/admin/keys/{name}/runs-on")
+async def api_ui_key_runs_on(name: str, req: _UIRunsOn, auth: AuthContext = Depends(require_admin)):
+    """Set or clear (null or empty) a key's "runs on" note: where it is used,
+    e.g. a machine name. A note shown to admins, so it must never hold a
+    secret: anything that looks like a key or token is refused."""
+    note = (req.runs_on or "").strip() or None
+    if note is not None:
+        if len(note) > _UI_RUNS_ON_MAX:
+            raise HTTPException(status_code=400, detail=f"runs-on is at most {_UI_RUNS_ON_MAX} characters")
+        if any(not c.isprintable() for c in note):
+            raise HTTPException(status_code=400, detail="runs-on may not hold control characters")
+        if _UI_SECRETISH_RE.search(note):
+            raise HTTPException(status_code=400, detail=(
+                "that looks like a key or token. Runs-on is a note shown to admins "
+                "(a machine name): never put a secret in it"))
+    if not await get_manager().store.set_api_key_runs_on(name, note):
+        raise HTTPException(status_code=404, detail=f"no live key '{name}'")
+    return {"name": name, "runs_on": note}
+
+
+@app.get("/api/admin/key-aliases")
+async def api_ui_key_aliases(auth: AuthContext = Depends(require_admin)):
+    """Board names mapped to keys of the caller's owner, with each key's
+    last use. Overview uses it to say when the agent behind a `to:` name
+    last used its key."""
+    rows = await get_manager().store.list_key_aliases()
+    return {"aliases": [
+        {"alias": r["alias"], "key": r["key"],
+         "last_used": r["last_used"].isoformat() if r.get("last_used") else None,
+         "revoked": bool(r.get("revoked_at"))}
+        for r in rows]}
+
+
+@app.put("/api/admin/key-aliases/{alias}")
+async def api_ui_key_alias_set(alias: str, req: _UIAliasSet, auth: AuthContext = Depends(require_admin)):
+    """Map a board name to a live key of the caller's owner (made, or moved
+    if the name was mapped already)."""
+    _ui_check_name(alias, "alias")
+    out = await get_manager().store.set_key_alias(alias, req.key)
+    if out is None:
+        raise HTTPException(status_code=404, detail=f"no live key '{req.key}'")
+    logger.info(f"Admin '{auth.name}' mapped alias '{alias}' to key '{req.key}'")
+    return out
+
+
+@app.delete("/api/admin/key-aliases/{alias}")
+async def api_ui_key_alias_delete(alias: str, auth: AuthContext = Depends(require_admin)):
+    if not await get_manager().store.delete_key_alias(alias):
+        raise HTTPException(status_code=404, detail=f"no alias '{alias}'")
+    return {"alias": alias, "deleted": True}
+
+
+@app.get("/api/admin/owners")
+async def api_ui_owners(auth: AuthContext = Depends(require_admin)):
+    """The caller's own owner, with counts. Deliberately not every owner:
+    an admin's reach ends at its owner (tenancy.py), so listing the others,
+    or even how many there are, would tell one tenant about another."""
+    o = await get_manager().store.owner_summary()
+    if o.get("created_at") is not None:
+        o["created_at"] = o["created_at"].isoformat()
+    return {"owners": [o], "scope": "yours"}
+
+
+# ── end UI v2: agents and admin ──────────────────────────────────────────────
+
+
 # ── UI v2: knowledge ─────────────────────────────────────────────────────────
 
 

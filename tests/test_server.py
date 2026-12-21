@@ -489,3 +489,174 @@ class TestAdminAPI:
 
         resp = await async_client.delete("/api/admin/keys/nonexistent")
         assert resp.status_code == 404
+
+
+# ── UI v2: agents and admin (group editing, aliases, runs-on, owners) ────────
+
+
+class TestAgentsAdminAPI:
+    """Routes behind Agents & groups, Keys, Overview and Owners. The store
+    scopes every call to the caller's owner; these check the route rules."""
+
+    @staticmethod
+    def _as_agent():
+        from epimneme.auth import AuthContext, get_auth, require_admin
+        from epimneme.server import app
+
+        async def _agent():
+            return AuthContext(name="deepseek-pc", role="agent", projects=["emu"], source="api_key")
+        app.dependency_overrides.pop(require_admin, None)
+        app.dependency_overrides[get_auth] = _agent
+
+    @pytest.mark.asyncio
+    async def test_replace_group_projects(self, async_client, mock_store):
+        mock_store.edit_key_group_projects.return_value = ["emu", "saturn"]
+        resp = await async_client.put("/api/admin/groups/emu-agents/projects",
+                                      json={"projects": ["emu", "saturn"]})
+        assert resp.status_code == 200, resp.text
+        assert resp.json() == {"name": "emu-agents", "projects": ["emu", "saturn"]}
+        assert mock_store.edit_key_group_projects.call_args.kwargs == {"replace": ["emu", "saturn"]}
+
+    @pytest.mark.asyncio
+    async def test_add_and_remove_group_projects(self, async_client, mock_store):
+        mock_store.edit_key_group_projects.return_value = ["emu", "n64"]
+        resp = await async_client.patch("/api/admin/groups/emu-agents/projects",
+                                        json={"add": ["n64"], "remove": ["saturn"]})
+        assert resp.status_code == 200
+        assert mock_store.edit_key_group_projects.call_args.kwargs == {"add": ["n64"], "remove": ["saturn"]}
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("bad", ["*", "__global__", "global-x", "", "two words"])
+    async def test_group_cannot_hold_wildcard_or_reserved(self, async_client, mock_store, bad):
+        for method, body in (("put", {"projects": [bad]}), ("patch", {"add": [bad]})):
+            resp = await getattr(async_client, method)("/api/admin/groups/g/projects", json=body)
+            assert resp.status_code == 400, (method, bad)
+        mock_store.edit_key_group_projects.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_unknown_group_is_404(self, async_client, mock_store):
+        mock_store.edit_key_group_projects.return_value = None
+        mock_store.get_key_group.return_value = None
+        mock_store.rename_key_group.return_value = None
+        mock_store.delete_key_group.return_value = None
+        assert (await async_client.put("/api/admin/groups/nope/projects", json={"projects": []})).status_code == 404
+        assert (await async_client.get("/api/admin/groups/nope")).status_code == 404
+        assert (await async_client.put("/api/admin/groups/nope/name", json={"name": "x"})).status_code == 404
+        assert (await async_client.delete("/api/admin/groups/nope")).status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_rename_group(self, async_client, mock_store):
+        from unittest.mock import patch
+        from epimneme.handoff import HandoffConfig
+
+        mock_store.rename_key_group.return_value = True
+        cfg = HandoffConfig(key_buckets={"emu-agents": "handoff-emu"})
+        with patch("epimneme.handoff._config", cfg):
+            resp = await async_client.put("/api/admin/groups/emu-agents/name", json={"name": "emu-crew"})
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["name"] == "emu-crew" and body["renamed"] is True
+        assert "handoff-emu" in body["handoff_note"]     # the bucket map is not carried over silently
+
+    @pytest.mark.asyncio
+    async def test_rename_taken_or_bad_name(self, async_client, mock_store):
+        mock_store.rename_key_group.return_value = False
+        assert (await async_client.put("/api/admin/groups/a/name", json={"name": "b"})).status_code == 409
+        assert (await async_client.put("/api/admin/groups/a/name", json={"name": "b c"})).status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_delete_group_refused_while_keys_are_in_it(self, async_client, mock_store):
+        mock_store.delete_key_group.return_value = {"deleted": False, "members": ["deepseek-pc", "gaming-pc"]}
+        resp = await async_client.delete("/api/admin/groups/emu-agents")
+        assert resp.status_code == 409
+        body = resp.json()
+        assert body["members"] == ["deepseek-pc", "gaming-pc"]
+        assert "deepseek-pc" in body["detail"] and "gaming-pc" in body["detail"]
+
+    @pytest.mark.asyncio
+    async def test_delete_empty_group(self, async_client, mock_store):
+        mock_store.delete_key_group.return_value = {"deleted": True, "revoked_members": ["old"]}
+        resp = await async_client.delete("/api/admin/groups/emu-agents")
+        assert resp.status_code == 200
+        assert resp.json()["deleted"] is True
+
+    @pytest.mark.asyncio
+    async def test_runs_on_set_and_clear(self, async_client, mock_store):
+        mock_store.set_api_key_runs_on.return_value = True
+        resp = await async_client.put("/api/admin/keys/gaming-pc/runs-on", json={"runs_on": "  gaming-pc, WSL "})
+        assert resp.status_code == 200
+        assert resp.json() == {"name": "gaming-pc", "runs_on": "gaming-pc, WSL"}
+        resp = await async_client.put("/api/admin/keys/gaming-pc/runs-on", json={"runs_on": ""})
+        assert resp.json()["runs_on"] is None
+        assert mock_store.set_api_key_runs_on.call_args.args == ("gaming-pc", None)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("note", [
+        "engram_abcdef",                                   # a key's prefix
+        "token " + "A1b2C3d4" * 5,                         # a long unbroken token
+        "x" * 121,                                         # too long
+        "line\nbreak",                                     # control character
+    ])
+    async def test_runs_on_refuses_what_looks_like_a_secret(self, async_client, mock_store, note):
+        resp = await async_client.put("/api/admin/keys/k/runs-on", json={"runs_on": note})
+        assert resp.status_code == 400
+        mock_store.set_api_key_runs_on.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_runs_on_unknown_key(self, async_client, mock_store):
+        mock_store.set_api_key_runs_on.return_value = False
+        resp = await async_client.put("/api/admin/keys/nope/runs-on", json={"runs_on": "pc"})
+        assert resp.status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_aliases(self, async_client, mock_store):
+        from datetime import datetime, timezone
+        mock_store.list_key_aliases.return_value = [
+            {"alias": "coordinator", "key": "coordinator-emu",
+             "last_used": datetime(2026, 12, 20, tzinfo=timezone.utc), "revoked_at": None}]
+        resp = await async_client.get("/api/admin/key-aliases")
+        assert resp.json() == {"aliases": [{"alias": "coordinator", "key": "coordinator-emu",
+                                            "last_used": "2026-12-20T00:00:00+00:00", "revoked": False}]}
+        mock_store.set_key_alias.return_value = {"alias": "coordinator", "key": "coordinator-emu"}
+        resp = await async_client.put("/api/admin/key-aliases/coordinator", json={"key": "coordinator-emu"})
+        assert resp.status_code == 200
+        mock_store.set_key_alias.return_value = None
+        resp = await async_client.put("/api/admin/key-aliases/coordinator", json={"key": "nope"})
+        assert resp.status_code == 404
+        resp = await async_client.put("/api/admin/key-aliases/bad%20name", json={"key": "k"})
+        assert resp.status_code == 400
+        mock_store.delete_key_alias.return_value = False
+        assert (await async_client.delete("/api/admin/key-aliases/gone")).status_code == 404
+
+    @pytest.mark.asyncio
+    async def test_owners_lists_only_the_callers_owner(self, async_client, mock_store):
+        mock_store.owner_summary.return_value = {
+            "id": DEFAULT_OWNER_ID, "name": "default", "created_at": None, "projects": 3,
+            "keys": 5, "live_keys": 4, "groups": 2, "memories": 10}
+        resp = await async_client.get("/api/admin/owners")
+        assert resp.status_code == 200
+        body = resp.json()
+        assert body["scope"] == "yours"
+        assert [o["id"] for o in body["owners"]] == [DEFAULT_OWNER_ID]
+
+    @pytest.mark.asyncio
+    async def test_agent_key_is_refused_everywhere(self, async_client, mock_store):
+        self._as_agent()
+        calls = [
+            ("GET", "/api/admin/groups/g", None),
+            ("PUT", "/api/admin/groups/g/projects", {"projects": []}),
+            ("PATCH", "/api/admin/groups/g/projects", {"add": []}),
+            ("PUT", "/api/admin/groups/g/name", {"name": "h"}),
+            ("DELETE", "/api/admin/groups/g", None),
+            ("PUT", "/api/admin/keys/k/runs-on", {"runs_on": "pc"}),
+            ("GET", "/api/admin/key-aliases", None),
+            ("PUT", "/api/admin/key-aliases/a", {"key": "k"}),
+            ("DELETE", "/api/admin/key-aliases/a", None),
+            ("GET", "/api/admin/owners", None),
+        ]
+        for method, path, body in calls:
+            resp = await async_client.request(method, path, json=body)
+            assert resp.status_code == 403, (method, path)
+        for m in ("edit_key_group_projects", "rename_key_group", "delete_key_group",
+                  "set_api_key_runs_on", "set_key_alias", "delete_key_alias", "owner_summary"):
+            getattr(mock_store, m).assert_not_called()

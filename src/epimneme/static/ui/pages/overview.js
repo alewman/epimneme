@@ -9,6 +9,7 @@ import { href } from '../router.js';
 import { chip, when, count, dataTable, resourceView, empty, truncate } from '../ui.js';
 import { listBoards, loadBoard, savedBoardName } from '../boards-data.js';
 import { waitingSummary, boardName } from '../boards-model.js';
+import { keyForName } from '../agents-model.js';
 
 const KIND_ORDER = ['fact', 'decision', 'observation', 'procedure', 'pattern', 'preference', 'issue'];
 
@@ -54,8 +55,10 @@ class EpOverview extends EpPage {
       return { names, rows, open };
     }, opts);
     this.keys.load(async () => {
-      const [k, g] = await Promise.all([api('/api/admin/keys', { signal }), api('/api/admin/groups', { signal })]);
-      return { keys: (k.keys || []).filter((x) => !x.revoked_at), groups: g.groups || [] };
+      const [k, g, a] = await Promise.all([api('/api/admin/keys', { signal }), api('/api/admin/groups', { signal }),
+        // Board name -> key mappings; an older server has none, so the exact-name match stands alone.
+        api('/api/admin/key-aliases', { signal }).catch((e) => { if (e.name === 'AbortError') throw e; return { aliases: null }; })]);
+      return { keys: (k.keys || []).filter((x) => !x.revoked_at), groups: g.groups || [], aliases: a.aliases };
     }, opts);
     this.activity.load(() => api('/api/activity', { params: { limit: 200 }, signal }), opts);
     this.upkeep.load(async () => {
@@ -97,7 +100,17 @@ class EpOverview extends EpPage {
 
   _waiting() {
     const you = boardName(this.me, savedBoardName());
-    const lastUsed = new Map(this.keys.state === 'ok' ? this.keys.data.keys.map((k) => [k.name, k.last_used]) : []);
+    const kd = this.keys.state === 'ok' ? this.keys.data : null;
+    const keyCell = (name) => {
+      const m = kd ? keyForName(name, kd.keys, kd.aliases) : null;
+      if (!m) {
+        return html`<span class="muted" title="No key has exactly this name and no board name maps it to a key, or keys are not readable">no key by this name</span>
+          ${kd && kd.aliases ? html` <a href=${href('agents', { alias: name })}>map it</a>` : nothing}`;
+      }
+      if (m.revoked) return html`<span class="muted">mapped to <span class="mono">${m.key}</span>, revoked</span>`;
+      return html`${when(m.last_used)}${m.via === 'alias'
+        ? html` <span class="muted small">as <a class="mono" href=${href('keys', { key: m.key })}>${m.key}</a></span>` : nothing}`;
+    };
     return html`<section class="card pane-main" aria-labelledby="ov-wait">
       <div class="card-head"><h2 id="ov-wait">Who the boards are waiting on</h2><a href=${href('boards')}>Open Boards</a></div>
       ${resourceView(this.boards, (d) => (d.names.length === 0
@@ -113,8 +126,7 @@ class EpOverview extends EpPage {
             { label: 'Board', cell: (r) => html`<span class="mono">${r.board}</span>` },
             { label: 'Threads waiting', cls: 'c-num', cell: (r) => count(r.count) },
             { label: 'Waiting since', cell: (r) => when(r.oldest) },
-            { label: 'Key last used', cell: (r) => (lastUsed.has(r.agent) ? when(lastUsed.get(r.agent))
-              : html`<span class="muted" title="No key has exactly this name, or keys are not readable">no key by this name</span>`) },
+            { label: 'Key last used', cell: (r) => keyCell(r.agent) },
           ],
         })), { label: 'Reading the boards' })}
     </section>`;

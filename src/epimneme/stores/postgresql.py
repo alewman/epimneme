@@ -344,6 +344,26 @@ class PostgresStore:
                         f"ALTER TABLE api_keys ADD COLUMN {col_name} {col_type}"
                     )
 
+            # ── UI v2: agents and admin (key aliases, "runs on") ──
+            # runs_on: a free-text note an admin keeps about where a key is
+            # used (a machine name). Never a secret; shown to admins only.
+            # key_aliases: board agent names (the `to:`/`from:` names) mapped
+            # to a key of the same owner, so the UI can say when the agent
+            # behind a name last used its key. One alias per owner.
+            await conn.execute("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS runs_on TEXT")
+            await conn.execute("""
+                CREATE TABLE IF NOT EXISTS key_aliases (
+                    owner_id    TEXT NOT NULL,
+                    alias       TEXT NOT NULL,
+                    key_id      TEXT NOT NULL REFERENCES api_keys(id) ON DELETE CASCADE,
+                    created_at  TIMESTAMPTZ DEFAULT NOW(),
+                    PRIMARY KEY (owner_id, alias)
+                )
+            """)
+            await conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_key_aliases_key ON key_aliases(key_id)")
+            # ── end UI v2: agents and admin ──
+
             # ── Schema migrations tracking ──
             await conn.execute("""
                 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -1836,7 +1856,7 @@ class PostgresStore:
         owner_id = owner_id or current_owner()
         async with self.pool.connection() as conn:
             sql = """SELECT id, key_prefix, name, role, projects, owner_id, group_id,
-                            created_at, expires_at, revoked_at, last_used
+                            created_at, expires_at, revoked_at, last_used, runs_on
                      FROM api_keys"""
             if owner_id == ALL_OWNERS:
                 cur = await conn.execute(sql + " ORDER BY created_at DESC")
@@ -1865,11 +1885,17 @@ class PostgresStore:
         # Read current key metadata
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT role, projects, owner_id, group_id FROM api_keys "
+                "SELECT id, role, projects, owner_id, group_id, runs_on FROM api_keys "
                 "WHERE name = %s AND revoked_at IS NULL",
                 (name,),
             )
             row = await cur.fetchone()
+            if row:
+                # UI v2: the new row keeps the old one's aliases (they
+                # cascade away with the old row's id) and its runs-on note.
+                cur = await conn.execute(
+                    "SELECT owner_id, alias FROM key_aliases WHERE key_id = %s", (row["id"],))
+                aliases = [dict(a) for a in await cur.fetchall()]
         if not row:
             return None
 
@@ -1892,6 +1918,18 @@ class PostgresStore:
                     (row["group_id"], name),
                 )
                 await conn.commit()
+        if aliases or row.get("runs_on"):
+            async with self.pool.connection() as conn:
+                cur = await conn.execute(
+                    "UPDATE api_keys SET runs_on = %s WHERE name = %s AND revoked_at IS NULL "
+                    "RETURNING id", (row.get("runs_on"), name))
+                new = await cur.fetchone()
+                for a in aliases:
+                    await conn.execute(
+                        "INSERT INTO key_aliases (owner_id, alias, key_id) VALUES (%s, %s, %s) "
+                        "ON CONFLICT (owner_id, alias) DO NOTHING",
+                        (a["owner_id"], a["alias"], new["id"]))
+                await conn.commit()
         return raw
 
     # ── Key groups ───────────────────────────────────────────────────────
@@ -1910,6 +1948,8 @@ class PostgresStore:
         return {"id": gid, "name": name, "projects": list(dict.fromkeys(projects))}
 
     async def list_key_groups(self) -> list[dict]:
+        """The served owner's groups (UI v2: scoped to the owner, as the
+        review of 2026-12-18 asked)."""
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 """SELECT g.id, g.name, cardinality(g.projects) AS project_count,
@@ -1917,7 +1957,9 @@ class PostgresStore:
                                    FILTER (WHERE k.name IS NOT NULL), '{}') AS members
                    FROM key_groups g
                    LEFT JOIN api_keys k ON k.group_id = g.id AND k.revoked_at IS NULL
-                   GROUP BY g.id ORDER BY g.name"""
+                   WHERE g.owner_id = %s
+                   GROUP BY g.id ORDER BY g.name""",
+                (current_owner(),),
             )
             return [dict(r) for r in await cur.fetchall()]
 
@@ -1933,16 +1975,21 @@ class PostgresStore:
                     for r in await cur.fetchall()]
 
     async def set_api_key_group(self, key_name: str, group_name: Optional[str]) -> bool:
-        """Put a key in a group (or take it out with None)."""
+        """Put a key in a group (or take it out with None). Both the key and
+        the group must belong to the served owner (UI v2 owner check)."""
+        owner = current_owner()
         async with self.pool.connection() as conn:
             if group_name is None:
                 cur = await conn.execute(
-                    "UPDATE api_keys SET group_id = NULL WHERE name = %s", (key_name,))
+                    "UPDATE api_keys SET group_id = NULL WHERE name = %s AND owner_id = %s",
+                    (key_name, owner))
             else:
                 cur = await conn.execute(
-                    """UPDATE api_keys SET group_id = (SELECT id FROM key_groups WHERE name = %s)
-                       WHERE name = %s AND EXISTS (SELECT 1 FROM key_groups WHERE name = %s)""",
-                    (group_name, key_name, group_name))
+                    """UPDATE api_keys SET group_id = (
+                           SELECT id FROM key_groups WHERE name = %s AND owner_id = %s)
+                       WHERE name = %s AND owner_id = %s
+                         AND EXISTS (SELECT 1 FROM key_groups WHERE name = %s AND owner_id = %s)""",
+                    (group_name, owner, key_name, owner, group_name, owner))
             await conn.commit()
             return cur.rowcount > 0
 
@@ -1963,6 +2010,180 @@ class PostgresStore:
                 (group_id,),
             )
             return [dict(r) for r in await cur.fetchall()]
+
+    # ── UI v2: agents and admin ──────────────────────────────────────────
+    # Group editing, key aliases, "runs on" and the owner summary for the
+    # admin UI. Every method here acts only inside the served owner
+    # (current_owner()); a name of another owner reads as not found.
+
+    async def get_key_group(self, name: str) -> Optional[dict]:
+        """One of the served owner's groups: id, name, projects, live
+        members and revoked members (names)."""
+        owner = current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id, name, projects, created_at FROM key_groups "
+                "WHERE name = %s AND owner_id = %s", (name, owner))
+            g = await cur.fetchone()
+            if not g:
+                return None
+            cur = await conn.execute(
+                "SELECT name, revoked_at FROM api_keys WHERE group_id = %s ORDER BY name",
+                (g["id"],))
+            keys = await cur.fetchall()
+        return {"id": g["id"], "name": g["name"], "projects": list(g["projects"] or []),
+                "created_at": g["created_at"],
+                "members": [k["name"] for k in keys if not k["revoked_at"]],
+                "revoked_members": [k["name"] for k in keys if k["revoked_at"]]}
+
+    async def edit_key_group_projects(
+        self, name: str, *, replace: Optional[list[str]] = None,
+        add: Optional[list[str]] = None, remove: Optional[list[str]] = None,
+    ) -> Optional[list[str]]:
+        """Replace a group's project list, or add to and remove from it, in
+        one locked step. Returns the new list, or None if the served owner
+        has no group of that name. Order is kept; duplicates are dropped."""
+        owner = current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id, projects FROM key_groups WHERE name = %s AND owner_id = %s FOR UPDATE",
+                (name, owner))
+            g = await cur.fetchone()
+            if not g:
+                await conn.rollback()
+                return None
+            projects = list(replace) if replace is not None else list(g["projects"] or [])
+            projects += list(add or [])
+            gone = set(remove or [])
+            projects = [p for p in dict.fromkeys(projects) if p not in gone]
+            await conn.execute("UPDATE key_groups SET projects = %s WHERE id = %s",
+                               (projects, g["id"]))
+            await conn.commit()
+        logger.info(f"Key group '{name}' projects now {projects}")
+        return projects
+
+    async def rename_key_group(self, name: str, new_name: str) -> Optional[bool]:
+        """Rename one of the served owner's groups. None: no such group;
+        False: the new name is taken (group names are unique installation-
+        wide, so the taken name may be another owner's: not said which)."""
+        owner = current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM key_groups WHERE name = %s AND owner_id = %s", (name, owner))
+            g = await cur.fetchone()
+            if not g:
+                return None
+            try:
+                await conn.execute("UPDATE key_groups SET name = %s WHERE id = %s",
+                                   (new_name, g["id"]))
+                await conn.commit()
+            except psycopg.errors.UniqueViolation:
+                await conn.rollback()
+                return False
+        logger.info(f"Key group '{name}' renamed to '{new_name}'")
+        return True
+
+    async def delete_key_group(self, name: str) -> Optional[dict]:
+        """Delete one of the served owner's groups if no live key is in it.
+
+        Returns None if there is no such group, ``{"deleted": False,
+        "members": [...]}`` when live keys are still in it (nothing changed),
+        else ``{"deleted": True, "revoked_members": [...]}``: revoked keys
+        that still pointed at it are taken out first."""
+        owner = current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM key_groups WHERE name = %s AND owner_id = %s FOR UPDATE",
+                (name, owner))
+            g = await cur.fetchone()
+            if not g:
+                await conn.rollback()
+                return None
+            cur = await conn.execute(
+                "SELECT name, revoked_at FROM api_keys WHERE group_id = %s ORDER BY name FOR UPDATE",
+                (g["id"],))
+            keys = await cur.fetchall()
+            live = [k["name"] for k in keys if not k["revoked_at"]]
+            if live:
+                await conn.rollback()
+                return {"deleted": False, "members": live}
+            await conn.execute("UPDATE api_keys SET group_id = NULL WHERE group_id = %s", (g["id"],))
+            await conn.execute("DELETE FROM key_groups WHERE id = %s", (g["id"],))
+            await conn.commit()
+        logger.info(f"Key group '{name}' deleted")
+        return {"deleted": True, "revoked_members": [k["name"] for k in keys]}
+
+    async def set_api_key_runs_on(self, name: str, runs_on: Optional[str]) -> bool:
+        """Set (or clear with None) the admin's "runs on" note of a live key
+        of the served owner."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "UPDATE api_keys SET runs_on = %s "
+                "WHERE name = %s AND owner_id = %s AND revoked_at IS NULL",
+                (runs_on, name, current_owner()))
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def list_key_aliases(self) -> list[dict]:
+        """The served owner's aliases: ``[{alias, key, last_used, revoked_at}]``."""
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                """SELECT a.alias, k.name AS key, k.last_used, k.revoked_at, a.created_at
+                   FROM key_aliases a JOIN api_keys k ON k.id = a.key_id
+                   WHERE a.owner_id = %s AND k.owner_id = %s ORDER BY a.alias""",
+                (current_owner(), current_owner()))
+            return [dict(r) for r in await cur.fetchall()]
+
+    async def set_key_alias(self, alias: str, key_name: str) -> Optional[dict]:
+        """Point ``alias`` at a live key of the served owner (made or moved).
+        None if the owner has no live key of that name."""
+        owner = current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "SELECT id FROM api_keys WHERE name = %s AND owner_id = %s AND revoked_at IS NULL",
+                (key_name, owner))
+            k = await cur.fetchone()
+            if not k:
+                return None
+            await conn.execute(
+                """INSERT INTO key_aliases (owner_id, alias, key_id) VALUES (%s, %s, %s)
+                   ON CONFLICT (owner_id, alias) DO UPDATE SET key_id = EXCLUDED.key_id""",
+                (owner, alias, k["id"]))
+            await conn.commit()
+        return {"alias": alias, "key": key_name}
+
+    async def delete_key_alias(self, alias: str) -> bool:
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                "DELETE FROM key_aliases WHERE owner_id = %s AND alias = %s",
+                (current_owner(), alias))
+            await conn.commit()
+            return cur.rowcount > 0
+
+    async def owner_summary(self) -> dict:
+        """The served owner only: id, name, when made, and counts. Never
+        another owner's row, nor how many owners there are."""
+        owner = current_owner()
+        async with self.pool.connection() as conn:
+            cur = await conn.execute(
+                f"""SELECT %(o)s AS id,
+                      (SELECT name FROM owners WHERE id = %(o)s) AS name,
+                      (SELECT created_at FROM owners WHERE id = %(o)s) AS created_at,
+                      (SELECT COUNT(*) FROM projects p WHERE p.owner_id = %(o)s
+                         AND p.name <> '{GLOBAL_PROJECT_NAME}') AS projects,
+                      (SELECT COUNT(*) FROM api_keys k WHERE k.owner_id = %(o)s) AS keys,
+                      (SELECT COUNT(*) FROM api_keys k WHERE k.owner_id = %(o)s
+                         AND k.revoked_at IS NULL) AS live_keys,
+                      (SELECT COUNT(*) FROM key_groups g WHERE g.owner_id = %(o)s) AS groups,
+                      (SELECT COUNT(*) FROM memories m JOIN projects p ON p.id = m.project_id
+                         WHERE p.owner_id = %(o)s AND NOT m.obsolete) AS memories""",
+                {"o": owner})
+            row = await cur.fetchone()
+        # name is None when the owner id on the keys has no owners row: shown
+        # as unknown, never invented.
+        return dict(row)
+
+    # ── end UI v2: agents and admin ──────────────────────────────────────
 
     async def add_project_to_api_key(self, key_id: str, project_name: str) -> None:
         async with self.pool.connection() as conn:
