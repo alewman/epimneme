@@ -489,3 +489,178 @@ class TestAdminAPI:
 
         resp = await async_client.delete("/api/admin/keys/nonexistent")
         assert resp.status_code == 404
+
+
+# ── Admin UI track C: shared activity, diagnostics, board thread index ───────
+
+
+@pytest.fixture
+def shared_bus(monkeypatch):
+    """A fresh bus with a fake store attached (no writer task)."""
+    import epimneme.activity as act
+    bus = act.ActivityBus()
+    monkeypatch.setattr(act, "_bus", bus)
+    store = AsyncMock()
+    store.list_activity_events.return_value = [
+        {"id": 7, "ts": "2026-12-20T00:00:00+00:00", "type": "write", "summary": "s",
+         "project": "proj-a", "agent": "k1", "detail": None, "memory_id": None}]
+    store.activity_stats.return_value = {"kept": 1, "oldest": None, "last_hour": 60,
+                                         "by_type_24h": {"write": 1}}
+    bus._store = store
+    return bus, store
+
+
+def _as(auth):
+    from epimneme.auth import get_auth, require_admin
+    from epimneme.server import app
+    app.dependency_overrides[get_auth] = lambda: auth
+    app.dependency_overrides[require_admin] = require_admin
+    return app
+
+
+class TestSharedActivity:
+    @pytest.mark.asyncio
+    async def test_admin_reads_the_table_with_paging_and_agent(self, async_client, shared_bus):
+        bus, store = shared_bus
+        resp = await async_client.get("/api/activity",
+                                      params={"since": 3, "before": 9, "agent": "k1", "limit": 50})
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["shared"] is True and d["events"][0]["agent"] == "k1"
+        kw = store.list_activity_events.call_args.kwargs
+        assert kw["since"] == 3 and kw["before"] == 9 and kw["agent"] == "k1"
+        assert kw["owner_id"] == DEFAULT_OWNER_ID and kw["projects_in"] is None
+        assert d["stats"]["events_per_minute"] == 1.0 and d["stats"]["shared"] is True
+
+    @pytest.mark.asyncio
+    async def test_scoped_key_is_limited_to_its_projects_in_sql(self, async_client, shared_bus, agent_auth):
+        bus, store = shared_bus
+        _as(agent_auth)
+        resp = await async_client.get("/api/activity")
+        assert resp.status_code == 200
+        assert store.list_activity_events.call_args.kwargs["projects_in"] == ["proj-a"]
+        assert resp.json()["stats"] is None
+        resp = await async_client.get("/api/activity", params={"project": "proj-b"})
+        assert resp.status_code == 403
+
+    @pytest.mark.asyncio
+    async def test_buffer_path_unchanged_without_a_store(self, async_client, monkeypatch):
+        import epimneme.activity as act
+        monkeypatch.setattr(act, "_bus", act.ActivityBus())
+        await act.get_activity_bus().emit("write", "one", agent="k9")
+        await act.get_activity_bus().emit("write", "two")
+        d = (await async_client.get("/api/activity")).json()
+        assert d["shared"] is False and len(d["events"]) == 2
+        d = (await async_client.get("/api/activity", params={"agent": "k9"})).json()
+        assert [e["summary"] for e in d["events"]] == ["one"]
+
+    @pytest.mark.asyncio
+    async def test_emit_is_a_queue_append_and_stamps_the_caller(self, monkeypatch):
+        import epimneme.activity as act
+        from epimneme.auth import AuthContext, _activate
+        bus = act.ActivityBus()
+        store = AsyncMock()
+        bus._store = store
+        from epimneme.tenancy import set_current_owner
+        _activate(AuthContext(name="coordinator", role="agent", projects=["p"], source="api_key"))
+        try:
+            ev = await bus.emit("write", "x", project="p")
+        finally:
+            act.set_current_agent(None)
+            set_current_owner(DEFAULT_OWNER_ID)
+        assert ev.agent == "coordinator"
+        assert bus._pending[0]["agent"] == "coordinator"
+        store.insert_activity_events.assert_not_called()        # nothing written on the request
+        await bus.flush()
+        store.insert_activity_events.assert_awaited_once()
+        assert bus._pending == []
+
+
+class TestDiagnosticsRoute:
+    @pytest.mark.asyncio
+    async def test_admin_sees_workers_db_and_model(self, async_client, mock_store):
+        from unittest.mock import MagicMock
+        mock_store.pool = MagicMock()
+        mock_store.pool.get_stats.return_value = {"pool_size": 2, "pool_available": 1}
+        mock_store.database_diagnostics.return_value = {
+            "version": "16.4", "name": "epimneme", "size_bytes": 1234,
+            "pgvector": "0.7.0", "embedding_column_dim": 384}
+        d = (await async_client.get("/api/admin/diagnostics")).json()
+        import os
+        assert d["worker"]["pid"] == os.getpid() and d["worker"]["uptime_seconds"] >= 0
+        assert d["workers"]["count"] >= 1
+        assert d["database"]["version"] == "16.4" and d["database"]["size_bytes"] == 1234
+        assert d["embedding"]["model"] and d["embedding"]["dimension"] == 384
+        assert d["pool"]["pool_size"] == 2
+        assert "dropped" in d["activity"]
+
+    @pytest.mark.asyncio
+    async def test_database_failure_is_reported_not_raised(self, async_client, mock_store):
+        from unittest.mock import MagicMock
+        mock_store.pool = MagicMock()
+        mock_store.database_diagnostics.side_effect = RuntimeError("down")
+        resp = await async_client.get("/api/admin/diagnostics")
+        assert resp.status_code == 200 and "error" in resp.json()["database"]
+
+    @pytest.mark.asyncio
+    async def test_agent_key_is_refused(self, async_client, agent_auth):
+        _as(agent_auth)
+        assert (await async_client.get("/api/admin/diagnostics")).status_code == 403
+
+
+class TestBoardThreadRoutes:
+    @pytest.mark.asyncio
+    async def test_index_passes_filters_and_pages(self, async_client, mock_store):
+        board = Project(name="emu", log_mode=True)
+        mock_store.get_project.return_value = board
+        mock_store.board_threads.return_value = {"threads": [], "total": 0, "messages": 0,
+                                                 "open": 0, "waiting": []}
+        resp = await async_client.get("/api/boards/emu/threads",
+                                      params={"state": "open", "wait": "aubrey", "limit": 20, "offset": 40})
+        assert resp.status_code == 200
+        d = resp.json()
+        assert d["log_mode"] is True and d["limit"] == 20 and d["offset"] == 40
+        args, kw = mock_store.board_threads.call_args
+        assert args == (board.id,) and kw == {"state": "open", "wait": "aubrey", "thread": None,
+                                              "limit": 20, "offset": 40}
+
+    @pytest.mark.asyncio
+    async def test_bad_state_and_unknown_board(self, async_client, mock_store):
+        mock_store.get_project.return_value = None
+        assert (await async_client.get("/api/boards/emu/threads", params={"state": "x"})).status_code == 400
+        assert (await async_client.get("/api/boards/emu/threads")).status_code == 404
+        assert (await async_client.get("/api/boards/emu/messages")).status_code == 400
+
+    @pytest.mark.asyncio
+    async def test_limit_is_capped(self, async_client, mock_store):
+        mock_store.get_project.return_value = Project(name="emu")
+        mock_store.board_threads.return_value = {"threads": [], "total": 0, "messages": 0,
+                                                 "open": 0, "waiting": []}
+        d = (await async_client.get("/api/boards/emu/threads", params={"limit": 9999})).json()
+        assert d["limit"] == 500
+
+    @pytest.mark.asyncio
+    async def test_a_key_without_the_project_is_refused(self, async_client, mock_store, agent_auth):
+        _as(agent_auth)
+        assert (await async_client.get("/api/boards/other/threads")).status_code == 403
+        assert (await async_client.get("/api/boards/other/messages",
+                                       params={"thread": "t"})).status_code == 403
+        mock_store.board_threads.assert_not_called()
+        mock_store.board_messages.assert_not_called()
+
+    @pytest.mark.asyncio
+    async def test_messages_have_the_recent_shape(self, async_client, mock_store):
+        from datetime import datetime, timezone
+        board = Project(name="emu", log_mode=True)
+        mock_store.get_project.return_value = board
+        row = {"id": "m1"}
+        mock_store.board_messages.return_value = [row]
+        from unittest.mock import MagicMock
+        mock_store._row_to_memory = MagicMock(return_value=_mem(
+            "hi", kind=MemoryKind.OBSERVATION, project_id=board.id, tags=["msg", "thread:t"],
+            created_at=datetime(2026, 12, 1, tzinfo=timezone.utc)))
+        d = (await async_client.get("/api/boards/emu/messages", params={"thread": "t"})).json()
+        assert d["thread"] == "t" and d["count"] == 1
+        m = d["memories"][0]
+        assert m["content"] == "hi" and m["tags"] == ["msg", "thread:t"] and "written_by" in m
+        assert mock_store.board_messages.call_args.args == (board.id, "t")

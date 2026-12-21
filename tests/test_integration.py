@@ -713,3 +713,231 @@ class TestPurge:
         assert purged == 1
         assert await store.get_memory(m1.id) is not None
         assert await store.get_memory(m2.id) is None
+
+
+# ── Admin UI track C: activity table, reflection runs, diagnostics, boards ───
+
+
+async def _truncate_ops(store: PostgresStore) -> None:
+    async with store.pool.connection() as conn:
+        await conn.execute("TRUNCATE activity_events, reflection_runs")
+        await conn.commit()
+
+
+def _event(i: int, **kw) -> dict:
+    from datetime import timedelta
+    return {"ts": _now() - timedelta(seconds=100 - i), "type": kw.get("type", "write"),
+            "summary": f"event {i}", "project": kw.get("project"), "agent": kw.get("agent"),
+            "detail": None, "memory_id": None, "owner_id": kw.get("owner_id", "default"),
+            "pid": 1}
+
+
+class TestActivityTable:
+    async def test_insert_list_filters_and_paging(self, store: PostgresStore):
+        await _truncate_ops(store)
+        await store.insert_activity_events(
+            [_event(i, project="a" if i % 2 else "b", agent="k1" if i < 5 else "k2")
+             for i in range(10)])
+        await store.insert_activity_events([_event(99, owner_id="other")])
+
+        rows = await store.list_activity_events("default", limit=500)
+        assert len(rows) == 10                        # the other owner's event is not read
+        assert rows[0]["summary"] == "event 9"        # newest first
+        assert isinstance(rows[0]["ts"], str)
+
+        newest = rows[0]["id"]
+        older = await store.list_activity_events("default", before=newest, limit=3)
+        assert [r["summary"] for r in older] == ["event 8", "event 7", "event 6"]
+        newer = await store.list_activity_events("default", since=rows[2]["id"])
+        assert [r["summary"] for r in newer] == ["event 9", "event 8"]
+
+        assert {r["agent"] for r in await store.list_activity_events("default", agent="k1")} == {"k1"}
+        only_a = await store.list_activity_events("default", projects_in=["a"])
+        assert only_a and {r["project"] for r in only_a} == {"a"}
+        assert await store.list_activity_events("default", types=["recall"]) == []
+
+    async def test_prune_keeps_last_rows_and_days(self, store: PostgresStore):
+        from datetime import timedelta
+        await _truncate_ops(store)
+        old = _event(0)
+        old["ts"] = _now() - timedelta(days=30)
+        await store.insert_activity_events([old] + [_event(i) for i in range(1, 8)])
+        await store.prune_activity_events(keep_rows=100, keep_days=14)
+        assert len(await store.list_activity_events("default")) == 7     # the 30-day-old one went
+        await store.prune_activity_events(keep_rows=3, keep_days=14)
+        rows = await store.list_activity_events("default")
+        assert [r["summary"] for r in rows] == ["event 7", "event 6", "event 5"]
+
+    async def test_stats(self, store: PostgresStore):
+        await _truncate_ops(store)
+        await store.insert_activity_events([_event(i, type="write" if i < 3 else "recall") for i in range(5)])
+        s = await store.activity_stats("default")
+        assert s["kept"] == 5 and s["last_hour"] == 5
+        assert s["by_type_24h"] == {"write": 3, "recall": 2}
+        assert s["oldest"]
+
+    async def test_bus_writes_through_and_survives_a_failing_store(self, store: PostgresStore):
+        from epimneme.activity import ActivityBus, set_current_agent
+        await _truncate_ops(store)
+        bus = ActivityBus()
+        bus._store = store                       # attach without the timer task
+        token = set_current_agent("agent-x")
+        try:
+            await bus.emit("write", "stored one", project="p")
+        finally:
+            from epimneme.activity import _current_agent
+            _current_agent.reset(token)
+        assert await bus.flush() == 1
+        from epimneme.tenancy import DEFAULT_OWNER_ID
+        rows = await store.list_activity_events(DEFAULT_OWNER_ID)
+        assert rows[0]["agent"] == "agent-x" and rows[0]["project"] == "p"
+
+        class Broken:
+            async def insert_activity_events(self, batch):
+                raise RuntimeError("database down")
+        bus._store = Broken()
+        await bus.emit("write", "lost")          # must not raise
+        assert await bus.flush() == 0
+        assert bus.writer_stats()["dropped"] == 1
+
+
+class TestReflectionRuns:
+    async def test_history_round_trip(self, store: PostgresStore):
+        await _truncate_ops(store)
+        rid = await store.start_reflection_run("manual", 42)
+        runs = await store.list_reflection_runs()
+        assert runs[0]["running"] is True and runs[0]["trigger"] == "manual"
+        await store.finish_reflection_run(rid, {"gc_obsoleted": 2, "consolidated": 1,
+                                                "conflicts_resolved": 0, "error": None,
+                                                "started_at": "2026-12-20T00:00:00+00:00",
+                                                "finished_at": "2026-12-20T00:00:05+00:00",
+                                                "duration_seconds": 5.0, "log": ""})
+        runs = await store.list_reflection_runs()
+        assert runs[0]["running"] is False
+        assert runs[0]["gc_obsoleted"] == 2 and runs[0]["pid"] == 42
+
+    async def test_history_is_capped(self, store: PostgresStore):
+        await _truncate_ops(store)
+        for _ in range(5):
+            rid = await store.start_reflection_run("scheduled", 1)
+            await store.finish_reflection_run(rid, {}, keep=3)
+        assert len(await store.list_reflection_runs(limit=50)) == 3
+
+    async def test_a_run_that_never_finished_is_a_failure(self, store: PostgresStore):
+        await _truncate_ops(store)
+        rid = await store.start_reflection_run("scheduled", 1)
+        async with store.pool.connection() as conn:
+            await conn.execute("UPDATE reflection_runs SET started_at = NOW() - INTERVAL '1 day' WHERE id = %s", (rid,))
+            await conn.commit()
+        run = (await store.list_reflection_runs())[0]
+        assert run["running"] is False and "did not finish" in run["error"]
+
+    async def test_scheduler_persists_and_reads_back(self, store: PostgresStore):
+        from unittest.mock import MagicMock, patch
+        from epimneme.core.config import EngramConfig
+        from epimneme.reflection import ReflectionResult
+        from epimneme.scheduler import ReflectionScheduler
+        await _truncate_ops(store)
+        mgr = MagicMock()
+        mgr.config = EngramConfig(pg_host="x", pg_user="x", pg_password="x", pg_database="x",
+                                  embeddings_enabled=False)
+        mgr.store = store
+        with patch("epimneme.scheduler.ReflectionEngine") as engine:
+            async def run():
+                return ReflectionResult(gc_obsoleted=4, started_at=_now(), finished_at=_now())
+            engine.return_value.run = run
+            await ReflectionScheduler(mgr, persist=True).run_now()
+        # A new scheduler (a restart, or another worker) reads the same history.
+        status = await ReflectionScheduler(mgr, persist=True).get_status_shared()
+        assert status["history_source"] == "database"
+        assert status["last_run"]["gc_obsoleted"] == 4
+        assert status["last_run"]["trigger"] == "manual"
+        assert len(status["history"]) == 1
+
+
+class TestDatabaseDiagnostics:
+    async def test_reports_version_size_and_vector_width(self, store: PostgresStore):
+        d = await store.database_diagnostics()
+        assert d["version"].split(".")[0].isdigit()
+        assert d["size_bytes"] > 0
+        assert d["name"] == _TEST_DB
+        assert d["embedding_column_dim"] == 384
+        assert d["pgvector"]
+
+
+async def _msg(store: PostgresStore, project_id: str, tags: list, content: str = "hello",
+               subject: str | None = None, at: int = 0, written_by: str | None = None):
+    from datetime import timedelta
+    m = Memory(kind=MemoryKind.OBSERVATION, content=content, subject=subject,
+               project_id=project_id, tags=tags, written_by=written_by,
+               created_at=datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=at))
+    return await store.store_memory(m)
+
+
+class TestBoardThreadIndex:
+    async def _board(self, store):
+        p = await store.create_project(Project(name="board", log_mode=True))
+        await _msg(store, p.id, ["msg", "thread:alpha", "from:a", "to:b", "kind:question"],
+                   content="\n  first line of alpha\nmore", at=0)
+        await _msg(store, p.id, ["msg", "thread:alpha", "from:b", "to:a", "kind:ack"],
+                   subject="Alpha subject", at=1)
+        await _msg(store, p.id, ["msg", "thread:alpha", "from:a", "to:b", "to:c"], at=2)
+        await _msg(store, p.id, ["msg", "thread:beta", "from:c", "to:a", "done", "file:x/y.tar"], at=3)
+        await _msg(store, p.id, ["msg", "thread:beta", "from:a", "to:c"], at=4)
+        await _msg(store, p.id, ["msg", "from:z", "to:all"], content="no thread", at=5)
+        await _msg(store, p.id, ["note", "thread:alpha"], at=6)            # not a message
+        return p
+
+    async def test_threads_are_read_like_boards_model(self, store: PostgresStore):
+        p = await self._board(store)
+        idx = await store.board_threads(p.id)
+        assert idx["total"] == 3 and idx["messages"] == 6 and idx["open"] == 2
+        by = {t["slug"]: t for t in idx["threads"]}
+        assert [t["slug"] for t in idx["threads"]] == ["-", "beta", "alpha"]   # latest first
+
+        a = by["alpha"]
+        assert a["count"] == 3 and a["done"] is False and a["after_done"] == 0
+        assert a["waits"] == ["b", "c"] and a["last_from"] == "a"
+        assert a["people"] == ["a", "b", "c"]
+        assert a["subject"] == "Alpha subject"     # the latest non-empty subject
+        assert a["kind"] is None and a["has_file"] is False
+        assert a["first_at"] < a["last_at"]
+
+        b = by["beta"]
+        assert b["done"] is True and b["after_done"] == 1 and b["waits"] == []
+        assert b["has_file"] is True
+
+        n = by["-"]
+        assert n["subject"] == "no thread" and n["waits"] == ["all"]
+
+    async def test_first_line_when_no_subject(self, store: PostgresStore):
+        p = await store.create_project(Project(name="board", log_mode=True))
+        await _msg(store, p.id, ["msg", "thread:t", "from:a", "to:b"], content="\n\n  Hi there  \nrest")
+        idx = await store.board_threads(p.id)
+        assert idx["threads"][0]["subject"] == "Hi there"
+
+    async def test_filters_paging_and_waiting(self, store: PostgresStore):
+        p = await self._board(store)
+        assert [t["slug"] for t in (await store.board_threads(p.id, state="open"))["threads"]] == ["-", "alpha"]
+        assert [t["slug"] for t in (await store.board_threads(p.id, state="done"))["threads"]] == ["beta"]
+        assert [t["slug"] for t in (await store.board_threads(p.id, wait="c"))["threads"]] == ["alpha"]
+        assert [t["slug"] for t in (await store.board_threads(p.id, thread="beta"))["threads"]] == ["beta"]
+        page = await store.board_threads(p.id, limit=1, offset=1)
+        assert page["total"] == 3 and [t["slug"] for t in page["threads"]] == ["beta"]
+        waiting = {w["name"]: w["count"] for w in page["waiting"]}
+        assert waiting == {"all": 1, "b": 1, "c": 1}
+
+    async def test_empty_board(self, store: PostgresStore):
+        p = await store.create_project(Project(name="board", log_mode=True))
+        idx = await store.board_threads(p.id)
+        assert idx == {"threads": [], "total": 0, "messages": 0, "open": 0, "waiting": []}
+
+    async def test_messages_of_one_thread(self, store: PostgresStore):
+        p = await self._board(store)
+        rows = await store.board_messages(p.id, "alpha")
+        assert [r["tags"][-1] for r in rows][:1] == ["kind:question"]
+        assert len(rows) == 3
+        assert [r["created_at"] for r in rows] == sorted(r["created_at"] for r in rows)
+        assert [r["content"] for r in await store.board_messages(p.id, "-")] == ["no thread"]
+        assert len(await store.board_messages(p.id, "alpha", limit=2, offset=2)) == 1
+        assert await store.board_messages(p.id, "nope") == []

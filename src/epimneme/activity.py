@@ -1,22 +1,68 @@
-"""Activity event bus — in-memory ring buffer for the unified logger.
+"""Activity event bus — ring buffer plus a shared, capped table.
 
 Captures all meaningful engram operations (writes, reads, sessions, entities,
 reflection, dedup, etc.) in a lightweight ring buffer that the dashboard polls
 via ``GET /api/activity``.
 
-Events are ephemeral — they only live in memory and are lost on restart.
-This is intentional: the activity stream is an operational view, not an audit
-log.  Persistent history lives in the memories/sessions tables.
+Since 2026-12-20 (admin UI track C) a worker whose bus has a store attached
+(``attach``, done in the server lifespan) also queues each event for the
+``activity_events`` table, so every worker reads every worker's events. The
+write path stays off the request: ``emit`` only appends to a list, and a
+background task inserts the queue in one batch about once a second. If the
+database refuses, the batch is dropped with a warning and requests carry on.
+The table is pruned to the last ``EPIMNEME_ACTIVITY_KEEP_ROWS`` rows or
+``EPIMNEME_ACTIVITY_KEEP_DAYS`` days, whichever keeps less. It is an
+operational view, not an audit log.
+
+Each event carries ``agent``: the key name (or sign-in) of the caller it was
+emitted for, read from a contextvar that auth sets with the owner.
 """
 
 from __future__ import annotations
 
 import asyncio
+import logging
+import os
 import time
+from contextvars import ContextVar
 from dataclasses import dataclass, field, asdict
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Optional
+
+from .tenancy import current_owner
+
+logger = logging.getLogger("engram.activity")
+
+# ── Ambient agent ────────────────────────────────────────────────────────────
+# The name of the caller being served, set where an AuthContext is minted
+# (auth._activate), like the owner in tenancy.py. emit() stamps it on events
+# that do not name an agent. Background jobs (the reflection loop) have none.
+
+_current_agent: ContextVar[Optional[str]] = ContextVar("epimneme_current_agent", default=None)
+
+
+def current_agent() -> Optional[str]:
+    return _current_agent.get()
+
+
+def set_current_agent(name: Optional[str]):
+    """Bind the caller's name for this task. Returns the token to reset with."""
+    return _current_agent.set(name or None)
+
+
+def _env_number(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, "") or default)
+    except ValueError:
+        return default
+
+
+KEEP_ROWS = int(_env_number("EPIMNEME_ACTIVITY_KEEP_ROWS", 20000))
+KEEP_DAYS = _env_number("EPIMNEME_ACTIVITY_KEEP_DAYS", 14)
+FLUSH_SECONDS = 1.0       # how often the queue is written
+PRUNE_SECONDS = 60.0      # how often each worker prunes the table
+MAX_PENDING = 5000        # queue bound while the database is unreachable
 
 
 class EventType(str, Enum):
@@ -82,6 +128,87 @@ class ActivityBus:
         # Per-type counters (for dashboard rate display)
         self._type_counts: dict[str, int] = {}
         self._started_at = time.time()
+        # Shared table (attach): queue, writer task, counters for diagnostics.
+        self._store: Any = None
+        self._pending: list[dict[str, Any]] = []
+        self._writer: Optional[asyncio.Task] = None
+        self._written = 0
+        self._dropped = 0
+        self._last_error: Optional[str] = None
+
+    # ── Shared table ─────────────────────────────────────────────────────
+
+    @property
+    def store(self) -> Any:
+        """The store events are shared through, or None (this worker only)."""
+        return self._store
+
+    def attach(self, store: Any) -> None:
+        """Share events through ``store`` and start the background writer.
+
+        Call from a running event loop (the server lifespan).
+        """
+        self._store = store
+        if self._writer is None or self._writer.done():
+            self._writer = asyncio.create_task(self._write_loop())
+
+    async def detach(self) -> None:
+        """Stop the writer, writing what is queued first (best effort)."""
+        task, self._writer = self._writer, None
+        if task:
+            task.cancel()
+            try:
+                await task
+            except (asyncio.CancelledError, Exception):
+                pass
+        try:
+            await self.flush()
+        except Exception:
+            pass
+        self._store = None
+
+    async def flush(self) -> int:
+        """Write the queue in one batch. On failure the batch is dropped."""
+        if not self._pending or self._store is None:
+            return 0
+        batch, self._pending = self._pending, []
+        try:
+            await self._store.insert_activity_events(batch)
+        except Exception as e:  # never let the feed hurt anything else
+            self._dropped += len(batch)
+            if str(e) != self._last_error:
+                logger.warning("activity: dropped %d events, table write failed: %s", len(batch), e)
+            self._last_error = str(e)
+            return 0
+        self._written += len(batch)
+        self._last_error = None
+        return len(batch)
+
+    async def _write_loop(self) -> None:
+        last_prune = 0.0
+        while True:
+            try:
+                await asyncio.sleep(FLUSH_SECONDS)
+                await self.flush()
+                now = time.monotonic()
+                if self._store is not None and now - last_prune >= PRUNE_SECONDS:
+                    last_prune = now
+                    await self._store.prune_activity_events(KEEP_ROWS, KEEP_DAYS)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:
+                logger.warning("activity: writer error: %s", e)
+
+    def writer_stats(self) -> dict[str, Any]:
+        return {
+            "shared": self._store is not None,
+            "queued": len(self._pending),
+            "written": self._written,
+            "dropped": self._dropped,
+            "last_error": self._last_error,
+            "keep_rows": KEEP_ROWS,
+            "keep_days": KEEP_DAYS,
+        }
 
     async def emit(
         self,
@@ -95,11 +222,14 @@ class ActivityBus:
     ) -> ActivityEvent:
         """Emit an activity event into the ring buffer and text log."""
         etype = event_type.value if isinstance(event_type, EventType) else event_type
+        if agent is None:
+            agent = current_agent()
+        now = datetime.now(timezone.utc)
         async with self._lock:
             self._counter += 1
             event = ActivityEvent(
                 id=self._counter,
-                ts=datetime.now(timezone.utc).isoformat(),
+                ts=now.isoformat(),
                 type=etype,
                 summary=summary,
                 project=project,
@@ -113,6 +243,17 @@ class ActivityBus:
                 self._events = self._events[-self._capacity:]
             # Update counter
             self._type_counts[etype] = self._type_counts.get(etype, 0) + 1
+            # Queue for the shared table: a list append, nothing awaited.
+            if self._store is not None:
+                self._pending.append({
+                    "ts": now, "type": etype, "summary": summary, "project": project,
+                    "agent": agent, "detail": detail, "memory_id": memory_id,
+                    "owner_id": current_owner(), "pid": os.getpid(),
+                })
+                if len(self._pending) > MAX_PENDING:
+                    over = len(self._pending) - MAX_PENDING
+                    del self._pending[:over]
+                    self._dropped += over
 
         # Write to disk outside the lock (fire-and-forget, never block the bus)
         try:

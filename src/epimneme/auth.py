@@ -23,6 +23,7 @@ DEMO_MODE = os.environ.get("EPIMNEME_DEMO_MODE", "") == "1"
 from fastapi import Depends, HTTPException, Request, Security
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from epimneme.activity import set_current_agent
 from epimneme.tenancy import (
     DEFAULT_OWNER_ID,
     is_reserved_project_name,
@@ -164,6 +165,8 @@ def _activate(auth: AuthContext) -> AuthContext:
     signature between the route and the store. See epimneme.tenancy.
     """
     set_current_owner(auth.owner_id)
+    # The caller's name, stamped as `agent` on activity events it causes.
+    set_current_agent(auth.name)
     return auth
 
 
