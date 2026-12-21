@@ -197,6 +197,8 @@ class EpHandoffs extends EpPage {
           <div class="col tight"><span class="lbl">3. Announce</span><span>A board message carries <span class="mono">file:&lt;bucket&gt;/&lt;path&gt;</span> and <span class="mono">sha256:&lt;hex&gt;</span>.</span></div>
           <div class="col tight"><span class="lbl">4. Fetch</span><span>The receiver asks for a download link, checks the hash and replies.</span></div>
         </div>
+        <p class="ho-note muted">This page cannot upload: the page's policy lets it talk only to this server, and the bytes
+          would have to go straight to the store. Agents upload with their own keys.</p>
       </section>
     </div>`;
   }

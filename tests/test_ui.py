@@ -157,6 +157,15 @@ class TestFiles:
         assert out.returncode == 0, out.stderr
         assert "boards-model: ok" in out.stdout
 
+    @pytest.mark.skipif(shutil.which("node") is None, reason="Node not installed")
+    def test_agents_model(self):
+        # Overview's "Key last used": a board name maps to a key by alias first,
+        # else by exact key name, never by a shared prefix.
+        out = subprocess.run(["node", str(REPO / "tests" / "ui" / "agents-model.test.mjs")],
+                             capture_output=True, text=True, timeout=60)
+        assert out.returncode == 0, out.stderr
+        assert "agents-model: ok" in out.stdout
+
 
 class TestWhoami:
     @pytest.mark.asyncio
@@ -575,3 +584,44 @@ class TestEntityNamesWithSlash:
         names = [r.path for r in app.routes if getattr(r, "path", "").endswith("/" + suffix)
                  and r.path.startswith("/api/entities/")]
         assert names == ["/api/entities/{entity_name:path}/" + suffix]
+
+
+class TestAgentsAdminPages:
+    """Agents & groups, Keys, Overview, Owners and Hand-offs after the group
+    editing, alias, runs-on and owners routes."""
+
+    @staticmethod
+    def _src(page):
+        return (UI_DIR / "pages" / f"{page}.js").read_text(encoding="utf-8")
+
+    def test_destructive_group_steps_ask_first(self):
+        body = self._src("agents")
+        for fn in ("async _deleteGroup(", "async _unmapAlias("):
+            start = body.index(fn)
+            chunk = body[start:body.index("\n  }\n", start)]
+            assert chunk.index("confirmDialog") < chunk.index("api("), fn
+        # Removing projects from a group asks before the PUT.
+        chunk = body[body.index("async _saveProjects("):]
+        assert chunk.index("confirmDialog") < chunk.index("api(")
+
+    def test_overview_uses_the_alias_mapping(self):
+        body = self._src("overview")
+        assert "/api/admin/key-aliases" in body and "keyForName" in body
+
+    def test_owners_page_reads_the_owner_route(self):
+        assert "/api/admin/owners" in self._src("owners")
+
+    def test_runs_on_is_labelled_as_an_admin_note(self):
+        body = self._src("keys")
+        assert "note shown to admins" in body and "never put a secret" in body
+
+    def test_handoffs_page_does_not_upload(self):
+        # A browser upload would PUT to the store's host, which the page policy
+        # (connect-src 'self') forbids; the page offers download links only.
+        body = self._src("handoffs")
+        assert "method: 'PUT'" not in body and "fetch(" not in body
+
+    @pytest.mark.asyncio
+    async def test_policy_still_allows_this_server_only(self, async_client):
+        resp = await async_client.get("/ui/agents")
+        assert "connect-src 'self';" in resp.headers["content-security-policy"]

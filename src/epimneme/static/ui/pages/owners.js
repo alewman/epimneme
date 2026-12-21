@@ -1,44 +1,40 @@
 // SPDX-License-Identifier: MIT
-// Owners: the tenants of this server. There is no owner endpoint yet, so
-// this page says what it will hold and shows only what the keys list gives
-// away: the owner id each of your keys belongs to.
+// Owners: the tenant this admin works in, with what it holds. The server
+// lists only the caller's own owner (GET /api/admin/owners): an admin's reach
+// ends at its owner, so other tenants, and how many there are, are not shown.
 import { html } from '../vendor/lit-core.min.js';
 import { api } from '../api.js';
 import { EpPage, Resource } from '../page.js';
 import { href } from '../router.js';
-import { dataTable, resourceView, when } from '../ui.js';
+import { count, dataTable, resourceView, when } from '../ui.js';
 
 class EpOwners extends EpPage {
   constructor() {
     super();
-    this.keys = new Resource(this);
+    this.owners = new Resource(this);
   }
 
   connectedCallback() {
     super.connectedCallback();
-    this.keys.load(async () => (await api('/api/admin/keys', { signal: this.signal })).keys || []);
+    this.owners.load(() => api('/api/admin/owners', { signal: this.signal }));
   }
 
-  _seen(keys) {
-    const by = new Map();
-    for (const k of keys) {
-      const id = k.owner_id || '(none recorded)';
-      const o = by.get(id) || { id, keys: 0, live: 0, first: k.created_at };
-      o.keys += 1;
-      if (!k.revoked_at) o.live += 1;
-      if (k.created_at && (!o.first || k.created_at < o.first)) o.first = k.created_at;
-      by.set(id, o);
-    }
+  _table(d) {
     return dataTable({
-      label: 'Owners seen on your keys',
-      rows: [...by.values()],
+      label: 'Your owner',
+      rows: d.owners || [],
       rowHeader: 0,
-      empty: 'You have no keys, so no owner id to show.',
+      empty: 'The server named no owner for you.',
       columns: [
+        { label: 'Name', cell: (o) => (o.name ? html`<span class="mono">${o.name}</span>`
+          : html`<span class="muted" title="Your keys carry this owner id, but the owners table has no row for it">unknown</span>`) },
         { label: 'Owner id', cell: (o) => html`<span class="mono wrap-any">${o.id}</span>` },
-        { label: 'Keys', cls: 'c-num', cell: (o) => html`<a href=${href('keys', { revoked: '1' })}>${o.keys}</a>` },
-        { label: 'Live keys', cls: 'c-num', cell: (o) => o.live },
-        { label: 'Oldest key', cls: 'nowrap', cell: (o) => when(o.first) },
+        { label: 'Projects', cls: 'c-num', cell: (o) => html`<a href=${href('projects')}>${count(o.projects)}</a>` },
+        { label: 'Memories', cls: 'c-num', cell: (o) => html`<a href=${href('memories')}>${count(o.memories)}</a>` },
+        { label: 'Keys', cls: 'c-num', cell: (o) => html`<a href=${href('keys', { revoked: '1' })}>${count(o.keys)}</a>` },
+        { label: 'Live keys', cls: 'c-num', cell: (o) => html`<a href=${href('keys')}>${count(o.live_keys)}</a>` },
+        { label: 'Groups', cls: 'c-num', cell: (o) => html`<a href=${href('agents')}>${count(o.groups)}</a>` },
+        { label: 'Made', cls: 'nowrap', cell: (o) => when(o.created_at, 'unknown') },
       ],
     });
   }
@@ -46,17 +42,17 @@ class EpOwners extends EpPage {
   render() {
     return html`<div class="page">
       <div class="row base"><h1>Owners</h1>
-        <span class="muted">The tenants of this server. There is one today.</span></div>
-      <section class="card card-pad prose" aria-labelledby="ow-what">
-        <h2 id="ow-what">What this page will hold</h2>
-        <p>Each owner has its own projects, memories and keys; a key works only inside its owner.
-          This page is meant to list the owners with their names, how many projects and keys each holds,
-          and when each was made.</p>
-        <p class="muted">The server has no endpoint that lists owners yet, so none of that is shown.
-          Below is only what the keys list already says: the owner id your own keys belong to.</p>
+        <span class="muted">The tenant you work in.</span></div>
+      <section class="card" aria-label="Your owner">
+        ${resourceView(this.owners, (d) => this._table(d), { label: 'Reading your owner' })}
       </section>
-      <section class="card" aria-label="Owners seen on your keys">
-        ${resourceView(this.keys, (k) => this._seen(k), { label: 'Reading keys' })}
+      <section class="card card-pad prose" aria-labelledby="ow-what">
+        <h2 id="ow-what">What an owner is</h2>
+        <p>Each owner has its own projects, memories, keys and groups; a key works only inside its owner,
+          and two owners may each have a project of the same name without seeing each other's.</p>
+        <p class="muted">Only your own owner is listed. An admin's reach ends at its owner, so the server does not say
+          which other owners exist, or how many. Memories counts those not marked obsolete; Projects leaves out the
+          owner's built-in global project.</p>
       </section>
     </div>`;
   }

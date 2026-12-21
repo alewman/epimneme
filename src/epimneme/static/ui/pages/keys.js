@@ -117,8 +117,26 @@ class EpKeys extends EpPage {
     }
   }
 
+  async _saveRunsOn(e, k) {
+    e.preventDefault();
+    const runs_on = String(new FormData(e.target).get('runs_on') || '').trim() || null;
+    this._busy = true;
+    try {
+      await api(`/api/admin/keys/${encodeURIComponent(k.name)}/runs-on`, { method: 'PUT', body: { runs_on } });
+      toast(runs_on ? `Noted: ${k.name} runs on ${runs_on}` : `Cleared the note on ${k.name}`);
+      await this._load(true);
+    } catch (err) {
+      toast(err.message, 'bad');
+    } finally {
+      this._busy = false;
+    }
+  }
+
   updated(changed) {
     super.updated(changed);
+    const r = this.querySelector('form[data-runs-for]');
+    if (r && r.dataset.runsFor !== this._runsFor) r.elements.runs_on.value = r.dataset.runsOn;
+    this._runsFor = r ? r.dataset.runsFor : null;
     // Unsaved edits belong to the key they were made on: Lit reuses the
     // drawer's form, so when another key opens, put its own values back.
     const f = this.querySelector('form[data-form-for]');
@@ -153,6 +171,7 @@ class EpKeys extends EpPage {
         <dt>Created</dt><dd>${fullTime(k.created_at)}</dd>
         <dt>Expires</dt><dd>${k.expires_at ? fullTime(k.expires_at) : 'never'}</dd>
         <dt>Last used</dt><dd>${k.last_used ? fullTime(k.last_used) : 'never'}</dd>
+        <dt>Runs on</dt><dd>${k.runs_on || html`<span class="muted">no note</span>`}</dd>
         ${k.revoked_at ? html`<dt>Revoked</dt><dd>${fullTime(k.revoked_at)}</dd>` : nothing}
       </dl>
       ${live ? html`<form class="col" @submit=${(e) => this._save(e, k)} data-form-for=${k.name}
@@ -168,6 +187,15 @@ class EpKeys extends EpPage {
           .value=${(k.projects || []).filter((p) => p !== '*').join(', ')}></textarea>
         <span class="faint small">Ignored for an admin, which reaches every project. ${group ? `The group ${group} adds its own list.` : ''}</span>
         <div class="row"><button class="btn pri" type="submit" ?disabled=${this._busy}>Save</button></div>
+      </form>
+      <form class="col" @submit=${(e) => this._saveRunsOn(e, k)} data-runs-for=${k.name} data-runs-on=${k.runs_on || ''}>
+        <h3 class="lbl">Runs on</h3>
+        <label for="kd-runs-on" class="lbl">Where this key is used (a note shown to admins)</label>
+        <input id="kd-runs-on" name="runs_on" class="in" maxlength="120" autocomplete="off"
+          placeholder="e.g. gaming-pc, WSL" .value=${k.runs_on || ''}>
+        <span class="faint small">A machine name or place, for you to tell keys apart. Every admin sees it: never put a secret here.
+          Empty clears it.</span>
+        <div class="row"><button class="btn" type="submit" ?disabled=${this._busy}>Save note</button></div>
       </form>` : html`<p class="muted">A revoked key cannot be changed. Make a new one instead.</p>`}`;
     return drawer({ id: 'kd-title', title: html`Key <span class="mono">${k.name}</span>`, actions, body, onClose: close });
   }
@@ -178,7 +206,8 @@ class EpKeys extends EpPage {
     const q = this.query;
     const needle = (q.q || '').trim().toLowerCase();
     const rows = d.keys.filter((k) => (q.revoked || !isRevoked(k))
-      && (!needle || k.name.toLowerCase().includes(needle) || (k.projects || []).some((p) => p.toLowerCase().includes(needle))));
+      && (!needle || k.name.toLowerCase().includes(needle) || (k.runs_on || '').toLowerCase().includes(needle)
+        || (k.projects || []).some((p) => p.toLowerCase().includes(needle))));
     const revokedCount = d.keys.filter(isRevoked).length;
     const table = dataTable({
       label: 'API keys',
@@ -194,6 +223,7 @@ class EpKeys extends EpPage {
         { label: 'Group', cls: 'nowrap', cell: (k) => (k.group_id
           ? html`<a class="mono" href=${href('agents')}>${d.groupName.get(k.group_id) || 'unknown'}</a>`
           : html`<span class="muted">none</span>`) },
+        { label: 'Runs on', cell: (k) => (k.runs_on ? k.runs_on : html`<span class="faint">no note</span>`) },
         { label: 'Owner', cell: (k) => html`<span class="mono" title=${k.owner_id || ''}>${(k.owner_id || '').slice(0, 8)}</span>` },
         { label: 'Expires', cls: 'nowrap', cell: (k) => when(k.expires_at, 'never') },
         { label: 'Last used', cls: 'nowrap', cell: (k) => when(k.last_used) },
@@ -223,7 +253,7 @@ class EpKeys extends EpPage {
       <div class="card card-pad">
         <form class="row" role="search" @submit=${(e) => e.preventDefault()}>
           <label for="kq" class="lbl">Filter</label>
-          <input id="kq" class="in grow" type="search" placeholder="Key or project name" autocomplete="off"
+          <input id="kq" class="in grow" type="search" placeholder="Key, project or runs-on note" autocomplete="off"
             .value=${q.q || ''} @input=${(e) => setQuery({ q: e.target.value }, { replace: true })}>
           <button class="btn" type="button" aria-pressed=${String(!!q.revoked)}
             @click=${() => setQuery({ revoked: q.revoked ? '' : '1' }, { replace: true })}>Show revoked</button>

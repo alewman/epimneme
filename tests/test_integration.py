@@ -103,7 +103,7 @@ async def _clean_tables(store: PostgresStore):
         await conn.execute("""
             TRUNCATE memory_entities, memory_access, relationships,
                      memories, sessions, entities, projects, api_keys,
-                     key_groups
+                     key_groups, key_aliases
             CASCADE
         """)
         await conn.commit()
@@ -625,6 +625,159 @@ class TestKeyGroups:
         old = await store.store_memory(Memory(kind=MemoryKind.FACT, content="unknown writer"))
         assert (await store.get_memory(mem.id)).written_by == "ps02"
         assert (await store.get_memory(old.id)).written_by is None
+
+
+class TestAgentsAdminStore:
+    """UI v2 agents and admin: group editing, aliases, runs-on, owner summary.
+    Everything acts inside the served owner."""
+
+    @staticmethod
+    def _as_owner(owner):
+        from epimneme.tenancy import set_current_owner
+        return set_current_owner(owner)
+
+    async def test_edit_group_projects(self, store: PostgresStore):
+        await store.create_key_group("ed", ["a", "b"])
+        assert await store.edit_key_group_projects("ed", add=["c", "a"], remove=["b"]) == ["a", "c"]
+        assert await store.edit_key_group_projects("ed", replace=["x", "x", "y"]) == ["x", "y"]
+        raw = await store.create_api_key(name="ed-k", role="agent", projects=[])
+        await store.set_api_key_group("ed-k", "ed")
+        assert set((await store.validate_api_key(raw))["projects"]) == {"x", "y"}
+        assert await store.edit_key_group_projects("nope", add=["a"]) is None
+
+    async def test_rename_group_keeps_members(self, store: PostgresStore):
+        await store.create_key_group("old-name", ["p"])
+        await store.create_key_group("taken", [])
+        raw = await store.create_api_key(name="rn-k", role="agent", projects=[])
+        await store.set_api_key_group("rn-k", "old-name")
+        assert await store.rename_key_group("old-name", "taken") is False
+        assert await store.rename_key_group("old-name", "new-name") is True
+        assert await store.rename_key_group("old-name", "x") is None
+        info = await store.validate_api_key(raw)
+        assert info["group_name"] == "new-name" and info["projects"] == ["p"]
+
+    async def test_delete_group_refused_while_live_keys_are_in_it(self, store: PostgresStore):
+        await store.create_key_group("del", ["p"])
+        await store.create_api_key(name="del-a", role="agent", projects=[])
+        await store.create_api_key(name="del-b", role="agent", projects=[])
+        await store.set_api_key_group("del-a", "del")
+        await store.set_api_key_group("del-b", "del")
+        await store.revoke_api_key("del-b")
+        assert await store.delete_key_group("del") == {"deleted": False, "members": ["del-a"]}
+        assert await store.get_key_group("del") is not None          # nothing changed
+        await store.set_api_key_group("del-a", None)
+        assert await store.delete_key_group("del") == {"deleted": True, "revoked_members": ["del-b"]}
+        assert await store.get_key_group("del") is None
+        keys = {k["name"]: k for k in await store.list_api_keys()}
+        assert keys["del-b"]["group_id"] is None                     # no dangling id left
+        assert await store.delete_key_group("del") is None
+
+    async def test_groups_of_another_owner_are_out_of_reach(self, store: PostgresStore):
+        from epimneme.tenancy import current_owner, reset_current_owner
+        mine = current_owner()
+        await store.create_key_group("theirs", ["secret"], owner_id="other-owner")
+        await store.create_api_key(name="mine-k", role="agent", projects=[])
+        assert await store.get_key_group("theirs") is None
+        assert await store.edit_key_group_projects("theirs", add=["x"]) is None
+        assert await store.rename_key_group("theirs", "mine-now") is None
+        assert await store.delete_key_group("theirs") is None
+        assert "theirs" not in {g["name"] for g in await store.list_key_groups()}
+        assert await store.set_api_key_group("mine-k", "theirs") is False
+        tok = self._as_owner("other-owner")
+        try:
+            g = await store.get_key_group("theirs")
+            assert g["projects"] == ["secret"]                       # untouched
+            assert await store.set_api_key_group("mine-k", None) is False   # not their key
+        finally:
+            reset_current_owner(tok)
+        assert current_owner() == mine
+
+    async def test_runs_on(self, store: PostgresStore):
+        await store.create_api_key(name="ro-k", role="agent", projects=[])
+        assert await store.set_api_key_runs_on("ro-k", "gaming-pc") is True
+        keys = {k["name"]: k for k in await store.list_api_keys()}
+        assert keys["ro-k"]["runs_on"] == "gaming-pc"
+        await store.cycle_api_key("ro-k")                            # carried over
+        keys = {k["name"]: k for k in await store.list_api_keys()}
+        assert keys["ro-k"]["runs_on"] == "gaming-pc"
+        assert await store.set_api_key_runs_on("ro-k", None) is True
+        assert await store.set_api_key_runs_on("nope", "x") is False
+        await store.revoke_api_key("ro-k")
+        assert await store.set_api_key_runs_on("ro-k", "x") is False
+
+    async def test_aliases_map_board_names_to_keys(self, store: PostgresStore):
+        from epimneme.tenancy import reset_current_owner
+        raw = await store.create_api_key(name="coordinator-emu", role="agent", projects=["emu"])
+        await store.validate_api_key(raw)                            # sets last_used
+        await store.create_api_key(name="deepseek-pc", role="agent", projects=["emu"])
+        assert await store.set_key_alias("coordinator", "coordinator-emu") == {
+            "alias": "coordinator", "key": "coordinator-emu"}
+        assert await store.set_key_alias("x", "no-such-key") is None
+        got = await store.list_key_aliases()
+        assert [(a["alias"], a["key"]) for a in got] == [("coordinator", "coordinator-emu")]
+        assert got[0]["last_used"] is not None
+        # One alias per owner: mapping again moves it.
+        await store.set_key_alias("coordinator", "deepseek-pc")
+        assert [a["key"] for a in await store.list_key_aliases()] == ["deepseek-pc"]
+        await store.set_key_alias("coordinator", "coordinator-emu")
+        # A cycled key keeps its aliases.
+        await store.cycle_api_key("coordinator-emu")
+        assert [a["key"] for a in await store.list_key_aliases()] == ["coordinator-emu"]
+        # Another owner neither sees this alias nor can point one at this owner's key.
+        tok = self._as_owner("other-owner")
+        try:
+            assert await store.list_key_aliases() == []
+            assert await store.set_key_alias("coordinator", "coordinator-emu") is None
+            assert await store.delete_key_alias("coordinator") is False
+        finally:
+            reset_current_owner(tok)
+        assert await store.delete_key_alias("coordinator") is True
+        assert await store.list_key_aliases() == []
+
+    async def test_alias_of_revoked_key_is_shown_revoked(self, store: PostgresStore):
+        await store.create_api_key(name="gone-k", role="agent", projects=[])
+        await store.set_key_alias("gone", "gone-k")
+        await store.revoke_api_key("gone-k")
+        (a,) = await store.list_key_aliases()
+        assert a["revoked_at"] is not None
+        assert await store.set_key_alias("gone2", "gone-k") is None   # only live keys can be mapped
+
+    async def test_owner_summary_is_the_served_owner_only(self, store: PostgresStore):
+        from epimneme.tenancy import current_owner, reset_current_owner
+        await store.create_api_key(name="os-a", role="agent", projects=[])
+        await store.create_api_key(name="os-b", role="agent", projects=[])
+        await store.revoke_api_key("os-b")
+        await store.create_key_group("os-g", [])
+        async with store.pool.connection() as conn:
+            await conn.execute("INSERT INTO owners (id, name) VALUES ('os-other-owner', 'tenant-b') "
+                               "ON CONFLICT (id) DO NOTHING")
+            await conn.commit()
+        try:
+            await store.create_api_key(name="os-other", role="agent", owner_id="os-other-owner")
+            await store.create_key_group("os-ghost-g", [], owner_id="os-ghost-owner")
+            o = await store.owner_summary()
+            assert o["id"] == current_owner()
+            assert o["name"] == "default"
+            assert (o["keys"], o["live_keys"], o["groups"]) == (2, 1, 1)
+            assert "tenant-b" not in str(o)
+            tok = self._as_owner("os-other-owner")
+            try:
+                o = await store.owner_summary()
+                assert (o["name"], o["keys"], o["groups"]) == ("tenant-b", 1, 0)
+            finally:
+                reset_current_owner(tok)
+            tok = self._as_owner("os-ghost-owner")
+            try:
+                o = await store.owner_summary()
+                assert o["name"] is None                   # no owners row: unknown, not invented
+                assert (o["keys"], o["groups"]) == (0, 1)
+            finally:
+                reset_current_owner(tok)
+        finally:
+            async with store.pool.connection() as conn:
+                await conn.execute("DELETE FROM api_keys WHERE owner_id = 'os-other-owner'")
+                await conn.execute("DELETE FROM owners WHERE id = 'os-other-owner'")
+                await conn.commit()
 
 
 class TestAPIKeys:
