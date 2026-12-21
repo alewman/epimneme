@@ -1,14 +1,17 @@
 // SPDX-License-Identifier: MIT
 // Boards: the agents' message boards, read from memories in log-mode projects.
-// Address: /ui/boards?project=emu&thread=saturn-carry&state=open&wait=aubrey
-// The reading of tags into threads is in boards-model.js.
+// Address: /ui/boards?project=emu&thread=saturn-carry&state=open&wait=aubrey&offset=100
+// The list is the server's thread index (GET /api/boards/{project}/threads,
+// grouped in SQL, a page of 100 at a time); a thread's messages are read when
+// it is opened (GET /api/boards/{project}/messages). The reading of one
+// thread's tags is boards-model.js's.
 import { html, nothing } from '../vendor/lit-core.min.js';
 import { api } from '../api.js';
 import { EpPage, Resource } from '../page.js';
 import { href, setQuery } from '../router.js';
-import { chip, when, empty, resourceView, toast } from '../ui.js';
-import { listBoards, loadBoard, savedBoardName, saveBoardName } from '../boards-data.js';
-import { KINDS, NO_THREAD, kindTone, verify, filterThreads, waitNames, messageTags, boardName } from '../boards-model.js';
+import { chip, when, empty, errorState, loading, resourceView, toast } from '../ui.js';
+import { listBoards, loadThreadIndex, loadThread, THREADS_PAGE, savedBoardName, saveBoardName } from '../boards-data.js';
+import { KINDS, NO_THREAD, kindTone, verify, messageTags, boardName } from '../boards-model.js';
 
 const STATES = [['open', 'Open'], ['done', 'Done'], ['all', 'All']];
 
@@ -22,8 +25,10 @@ class EpBoards extends EpPage {
   constructor() {
     super();
     this.boards = new Resource(this);   // [names]
-    this.board = new Resource(this);    // {threads, total, truncated}
+    this.board = new Resource(this);    // a page of the thread index
+    this.thread = new Resource(this);   // the open thread with its messages, or null
     this._loaded = null;
+    this._threadKey = null;
     this._sending = false;
     this._formError = '';
     this._compose = false;
@@ -41,18 +46,50 @@ class EpBoards extends EpPage {
     this.every(60000, () => this._reload(true));
   }
 
+  get _offset() { return Math.max(0, parseInt(this.query.offset || '0', 10) || 0); }
+
   willUpdate(changed) {
-    if (changed.has('query') && this.query.project && this.query.project !== this._loaded) {
-      this._loaded = this.query.project;
-      this._compose = false;
+    if (!changed.has('query') || !this.query.project) return;
+    const q = this.query;
+    const key = JSON.stringify([q.project, q.state || 'open', q.wait || '', this._offset]);
+    if (key !== this._loaded) {
+      if (!this._loaded || JSON.parse(this._loaded)[0] !== q.project) this._compose = false;
+      this._loaded = key;
       this._reload();
     }
   }
 
+  updated(changed) {
+    super.updated(changed);
+    // Read the open thread's messages when the thread shown changes.
+    const slug = this._curSlug();
+    const key = slug ? `${this.query.project}\n${slug}` : null;
+    if (key !== this._threadKey) {
+      this._threadKey = key;
+      if (slug) this._loadThread(slug);
+    }
+  }
+
   _reload(quiet = false) {
+    const q = this.query;
+    if (!q.project) return undefined;
+    const p = this.board.load(() => loadThreadIndex(q.project,
+      { state: q.state || 'open', wait: q.wait || '', offset: this._offset }, this.signal), { quiet });
+    if (quiet && this._threadKey) this._loadThread(this._curSlug(), true);
+    return p;
+  }
+
+  _loadThread(slug, quiet = false) {
     const project = this.query.project;
-    if (!project) return undefined;
-    return this.board.load(() => loadBoard(project, this.signal), { quiet });
+    if (!slug || !project) return undefined;
+    return this.thread.load(async () => ({ slug, thread: await loadThread(project, slug, this.signal) }), { quiet });
+  }
+
+  /** The thread named in the address, else the first on this page. */
+  _curSlug() {
+    if (this.query.thread) return this.query.thread;
+    if (this.board.state !== 'ok') return null;
+    return this.board.data.threads.length ? this.board.data.threads[0].slug : null;
   }
 
   get _you() { return boardName(this.me, savedBoardName()); }
@@ -66,25 +103,28 @@ class EpBoards extends EpPage {
 
   _threadLabel(slug) { return slug === NO_THREAD ? 'no thread: tag' : slug; }
 
-  _threadList(d, shown, cur) {
+  _threadList(d, curSlug) {
     const q = this.query;
     const state = q.state || 'open';
+    const shown = d.threads;
+    const names = (d.waiting || []).map((w) => w.name);
+    const page = (delta) => href('boards', { ...q, offset: String(Math.max(0, d.offset + delta) || ''), thread: '' });
     return html`<section class="card pane-list" aria-label="Threads">
       <div class="card-head">
         <div class="row tight" role="group" aria-label="Thread state">
-          ${STATES.map(([v, label]) => html`<a class="btn" href=${href('boards', { ...q, state: v === 'open' ? '' : v, thread: '' })}
+          ${STATES.map(([v, label]) => html`<a class="btn" href=${href('boards', { ...q, state: v === 'open' ? '' : v, thread: '', offset: '' })}
             aria-current=${state === v ? 'true' : nothing}>${label}</a>`)}
         </div>
         <span class="row tight">
           <label for="waitsel" class="lbl">Waiting on</label>
-          <select id="waitsel" class="in" .value=${q.wait || ''} @change=${(e) => setQuery({ wait: e.target.value, thread: '' })}>
+          <select id="waitsel" class="in" .value=${q.wait || ''} @change=${(e) => setQuery({ wait: e.target.value, thread: '', offset: '' })}>
             <option value="">anyone</option>
-            ${[...new Set([...waitNames(d.threads), ...(q.wait ? [q.wait] : [])])].map((n) => html`<option value=${n} ?selected=${n === q.wait}>${n}</option>`)}
+            ${[...new Set([...names, ...(q.wait ? [q.wait] : [])])].sort().map((n) => html`<option value=${n} ?selected=${n === q.wait}>${n}</option>`)}
           </select>
         </span>
       </div>
       ${shown.length ? html`<ul class="list">${shown.map((t) => html`<li>
-        <a class="thread" href=${href('boards', { ...q, thread: t.slug })} aria-current=${cur && t.slug === cur.slug && !this._compose ? 'true' : nothing}>
+        <a class="thread" href=${href('boards', { ...q, thread: t.slug })} aria-current=${t.slug === curSlug && !this._compose ? 'true' : nothing}>
           <span class="row between">
             <span class="slug">${this._threadLabel(t.slug)}</span>
             <span class="faint small nowrap">${when(t.lastAt)}</span>
@@ -94,13 +134,18 @@ class EpBoards extends EpPage {
             ${this._stateChip(t)}
             ${t.kind ? chip(`kind:${t.kind}`, kindTone(t.kind)) : nothing}
             ${t.hasFile ? chip('file') : nothing}
-            <span class="faint small push">${t.messages.length} ${t.messages.length === 1 ? 'message' : 'messages'}</span>
+            <span class="faint small push">${t.count} ${t.count === 1 ? 'message' : 'messages'}</span>
           </span>
         </a></li>`)}</ul>`
-        : empty(d.threads.length ? 'No threads match. Change the state or the waiting-on filter.'
+        : empty(d.messages ? 'No threads match. Change the state or the waiting-on filter.'
           : 'This board has no messages yet. A message is a memory tagged msg.')}
       <div class="card-foot small">
-        <span>${d.total} messages${d.truncated ? ', the newest only: this board is longer than the page reads' : ''}</span>
+        <span>${d.total > shown.length ? `${d.offset + 1}–${d.offset + shown.length} of ${d.total}` : d.total}
+          ${d.total === 1 ? 'thread' : 'threads'} shown; ${d.open} open, ${d.messages} messages on the board</span>
+        ${d.offset > 0 || d.offset + shown.length < d.total ? html`<span class="row tight">
+          ${d.offset > 0 ? html`<a class="btn" href=${page(-THREADS_PAGE)}>Newer</a>` : nothing}
+          ${d.offset + shown.length < d.total ? html`<a class="btn" href=${page(THREADS_PAGE)}>Older</a>` : nothing}
+        </span>` : nothing}
         <span class="row tight">
           <button class="btn" type="button" @click=${() => this._reload(true).then(() => toast('Board refreshed'))}>Refresh</button>
           <button class="btn" type="button" aria-pressed=${String(this._compose)} @click=${() => { this._compose = !this._compose; this._formError = ''; }}>New thread</button>
@@ -128,7 +173,7 @@ class EpBoards extends EpPage {
     </li>`;
   }
 
-  _thread(cur) {
+  _thread(row, cur) {
     const copy = async () => {
       try { await navigator.clipboard.writeText(location.href); toast('Link copied'); }
       catch (e) { toast('Could not copy. The address bar has the link.', 'bad'); }
@@ -137,7 +182,7 @@ class EpBoards extends EpPage {
       <div class="card-head">
         <div class="row">
           <h2 id="th-title" class="mono">${cur.slug === NO_THREAD ? 'Messages with no thread: tag' : `thread:${cur.slug}`}</h2>
-          ${this._stateChip(cur)}
+          ${this._stateChip(row || cur)}
         </div>
         <button class="btn" type="button" @click=${copy}>Copy link</button>
       </div>
@@ -175,7 +220,8 @@ class EpBoards extends EpPage {
       this._compose = false;
       toast('Message written to the board');
       await this._reload(true);
-      if (!cur) setQuery({ thread, state: d.done ? 'all' : '' });
+      if (cur) await this._loadThread(cur.slug, true);
+      else setQuery({ thread, state: d.done ? 'all' : '', offset: '' });
     } catch (err) {
       this._formError = err.message;
     } finally {
@@ -189,7 +235,7 @@ class EpBoards extends EpPage {
     const you = this._you;
     const set = (k) => (e) => { d[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value; };
     const names = this.board.state === 'ok'
-      ? [...new Set(this.board.data.threads.flatMap((t) => t.people))].filter((n) => n !== you).sort() : [];
+      ? [...new Set([...this.board.data.threads.flatMap((t) => t.people), ...(cur ? cur.people : [])])].filter((n) => n !== you).sort() : [];
     const key = cur ? cur.slug : '';
     if (this._draftFor !== key) { this._draftFor = key; d.to = ''; }   // another thread: suggest its own recipient
     if (cur && !d.to) d.to = (cur.last.from && cur.last.from !== you ? cur.last.from : cur.people.find((n) => n !== you)) || '';
@@ -225,17 +271,19 @@ class EpBoards extends EpPage {
   }
 
   _board(d) {
-    const q = this.query;
-    const shown = filterThreads(d.threads, { state: q.state || 'open', wait: q.wait || '' });
-    // The thread named in the address, even if the filters would hide it.
-    const cur = d.threads.find((t) => t.slug === q.thread) || shown[0] || null;
-    const missing = q.thread && !d.threads.some((t) => t.slug === q.thread);
+    // The thread named in the address, even if the filters or the page would hide it.
+    const slug = this._curSlug();
+    const row = d.threads.find((t) => t.slug === slug) || null;
+    const main = this._compose ? html`<section class="card pane-main">${this._form(null)}</section>`
+      : !slug ? html`<section class="card pane-main">${empty('Pick a thread, or start one with New thread.')}</section>`
+      : this.thread.state !== 'ok' || this.thread.data.slug !== slug
+        ? html`<section class="card pane-main">${this.thread.state === 'error'
+          ? errorState(this.thread.error, () => this._loadThread(slug)) : loading(`Reading thread ${slug}`)}</section>`
+      : this.thread.data.thread ? this._thread(row, this.thread.data.thread)
+      : html`<section class="card pane-main">${empty(`There is no thread "${slug}" on this board.`)}</section>`;
     return html`<div class="split">
-      ${this._threadList(d, shown, cur)}
-      ${this._compose ? html`<section class="card pane-main">${this._form(null)}</section>`
-        : missing ? html`<section class="card pane-main">${empty(`There is no thread "${q.thread}" on this board.`)}</section>`
-        : cur ? this._thread(cur)
-        : html`<section class="card pane-main">${empty('Pick a thread, or start one with New thread.')}</section>`}
+      ${this._threadList(d, slug)}
+      ${main}
     </div>`;
   }
 

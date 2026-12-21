@@ -4,7 +4,7 @@
 import assert from 'node:assert/strict';
 import {
   parseMessage, buildThreads, filterThreads, waitNames, waitingSummary,
-  verify, messageTags, boardName, NO_THREAD,
+  verify, messageTags, boardName, NO_THREAD, threadFromIndex,
 } from '../../src/epimneme/static/ui/boards-model.js';
 
 const mem = (id, at, tags, extra = {}) => ({ id, created_at: at, content: `body ${id}`, tags, ...extra });
@@ -101,6 +101,18 @@ const threads = buildThreads(rows);
   assert.equal(boardName({ name: 'coordinator-emu' }, ''), 'coordinator-emu');
   assert.equal(boardName({ name: 'aubrey@example.com' }, 'boss'), 'boss');
   assert.equal(boardName(null, ''), '');
+}
+
+// threadFromIndex: a server index row reads like a built thread (no messages)
+{
+  const t = threadFromIndex({ slug: 'files', count: 2, first_at: 'a', last_at: 'b', done: false, after_done: 0,
+    waits: ['aubrey'], people: ['coordinator', 'deepseek-pc'], has_file: true, kind: 'blocked', subject: 'Fetch test' });
+  const built = threads.find((x) => x.slug === 'files');
+  for (const k of ['slug', 'done', 'afterDone', 'waits', 'hasFile', 'kind', 'subject']) {
+    assert.deepEqual(t[k], built[k], k);
+  }
+  assert.equal(t.count, built.messages.length);
+  assert.deepEqual(threadFromIndex({ slug: '-' }).waits, []);
 }
 
 console.log('boards-model: ok');

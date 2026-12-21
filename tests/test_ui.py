@@ -817,3 +817,81 @@ class TestAgentsAdminPages:
             out = subprocess.run(["node", "--check", "--input-type=module"], input=f.read_text(encoding="utf-8"),
                                  capture_output=True, text=True, timeout=60)
             assert out.returncode == 0, (f.name, out.stderr)
+
+
+class TestOpsTrackC:
+    """Admin UI track C: graph palette, shared activity, diagnostics, board index."""
+
+    @staticmethod
+    def _theme_blocks() -> dict[str, dict[str, str]]:
+        """Token values per theme block of styles.css: light, dark (system), dark (chosen)."""
+        css = (UI_DIR / "styles.css").read_text(encoding="utf-8")
+        starts = {
+            "light": css.index(":root {"),
+            "dark-system": css.index(":root:not([data-theme=light]) {"),
+            "dark-chosen": css.index(":root[data-theme=dark] {"),
+        }
+        out = {}
+        for name, i in starts.items():
+            block = css[i:css.index("}", i)]
+            out[name] = dict(re.findall(r"--([a-z0-9-]+):\s*(#[0-9A-Fa-f]{6})", block))
+        return out
+
+    @staticmethod
+    def _contrast(a: str, b: str) -> float:
+        def lum(h: str) -> float:
+            def ch(c: int) -> float:
+                c = c / 255
+                return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+            r, g, bl = (int(h[i:i + 2], 16) for i in (1, 3, 5))
+            return 0.2126 * ch(r) + 0.7152 * ch(g) + 0.0722 * ch(bl)
+        hi, lo = sorted((lum(a), lum(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def test_categorical_palette_is_3_to_1_on_the_graph_background_in_both_themes(self):
+        blocks = self._theme_blocks()
+        assert blocks["dark-system"] == blocks["dark-chosen"]   # the two dark blocks stay identical
+        for theme, tok in blocks.items():
+            cats = {k: v for k, v in tok.items() if k.startswith("cat-")}
+            assert sorted(cats) == [f"cat-{i}" for i in range(10)], theme
+            # The drawing sits on --bg (.graph-svg); nodes are ringed with --surf.
+            for bg in ("bg", "surf"):
+                for k, v in cats.items():
+                    ratio = self._contrast(v, tok[bg])
+                    assert ratio >= 3.0, f"{theme}: --{k} {v} on --{bg} {tok[bg]} is {ratio:.2f}:1"
+            assert len(set(cats.values())) == 10, theme
+
+    def test_graph_colours_by_kind_with_a_legend_and_text(self):
+        js = (UI_DIR / "pages" / "graph.js").read_text(encoding="utf-8")
+        css = (UI_DIR / "styles.css").read_text(encoding="utf-8")
+        assert "kindSlots" in js and 'class="legend' in js
+        assert "graph-node cat-" in js                    # the drawing
+        assert "kindKey(d.slots, n.kind)" in js           # the tables: swatch and the kind in text
+        for i in range(1, 10):
+            assert f".graph-node.cat-{i} {{ fill: var(--cat-{i}); }}" in css
+            assert f".swatch.cat-{i} {{ background: var(--cat-{i}); }}" in css
+
+    def test_boards_use_the_thread_index(self):
+        data = (UI_DIR / "boards-data.js").read_text(encoding="utf-8")
+        page = (UI_DIR / "pages" / "boards.js").read_text(encoding="utf-8")
+        assert "/threads" in data and "/messages" in data
+        assert "loadThreadIndex" in page and "loadThread(" in page
+        assert "loadBoard(" not in page
+
+    def test_activity_and_diagnostics_pages_read_the_new_fields(self):
+        act = (UI_DIR / "pages" / "activity.js").read_text(encoding="utf-8")
+        assert "e.agent" in act and "since" in act and "before" in act
+        diag = (UI_DIR / "pages" / "diagnostics.js").read_text(encoding="utf-8")
+        assert "/api/admin/diagnostics" in diag
+
+    @pytest.mark.asyncio
+    async def test_new_routes_are_registered_with_their_auth(self):
+        from epimneme.server import app
+        from epimneme.auth import get_auth, require_admin
+        want = {"/api/admin/diagnostics": require_admin,
+                "/api/boards/{project}/threads": get_auth,
+                "/api/boards/{project}/messages": get_auth}
+        for path, dep in want.items():
+            route = next(r for r in app.routes if getattr(r, "path", "") == path)
+            deps = [d.call for d in route.dependant.dependencies]
+            assert dep in deps, path

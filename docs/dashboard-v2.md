@@ -154,6 +154,10 @@ server knows nothing of it. `boards-model.js` holds the reading:
     across a cycle; returned by `GET /api/admin/keys`.
   - `GET /api/admin/owners`: the caller's own owner with counts, never the others (see Owners
     below).
+- Operations (2026-12-20, store side in `stores/ops.py`, routes in the marked block of
+  `server.py`): tables `activity_events` and `reflection_runs`; `GET /api/activity` takes `before`
+  and `agent`; `GET /api/admin/diagnostics` (admin); `GET /api/boards/{project}/threads` and
+  `/messages` (`get_auth` + `enforce_project_access`). See "What is left" for each.
 
 ## What is left
 
@@ -174,12 +178,17 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
 - **Browsing all projects, a memory in no project shows "unknown" project:** `recent` rows carry
   only the id of the owner's no-project space, which `/api/projects` does not list. A search
   over all projects and the drawer (`GET /api/memories/{id}`) carry the name and show "none".
-- **Boards read at most 2,000 messages per board** (four calls of 500) and group them in the
-  browser. A longer board needs a server-side thread index.
+- **Boards** (closed 2026-12-20): the page reads the server's thread index,
+  `GET /api/boards/{project}/threads` (grouped in SQL by `stores/ops.py` with the rules of
+  `boards-model.js`; `state`, `wait`, `thread`, `limit` up to 500, `offset`), 100 threads a page,
+  and loads a thread's messages when it is opened (`GET /api/boards/{project}/messages?thread=`).
+  Both use `get_auth` and `enforce_project_access`, as reading the board through `recent` does.
+  The index's subject is the latest non-empty subject (else the first line of the first message).
+  **Overview and Waiting on you still use `loadBoard`** (at most 2,000 messages, grouped in the
+  browser); they could move to the index with `state=open` and its `waiting` summary.
 - **Overview "Key last used"** takes a `to:` name through the board-name mapping kept on Agents &
   groups, else a key of exactly that name. Nothing is guessed: an unmapped `coordinator` is not
   taken to be `coordinator-emu`; the cell offers "map it".
-- **Activity** is one worker's in-memory buffer (said on the card); events carry no agent name.
 - **Entities: connected entities from `explore` carry no project**, so their links assume the
   project of the entity they were reached from. (The name filter searches the whole set on the
   server since 2026-12-20: `/api/entities?q=`.)
@@ -188,13 +197,17 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   copies were merged into their project entity, 224 shared names remain global. Drawer route:
   `GET /api/entities/{name}/memories` (`get_auth`, `enforce_project_access`; a non-admin key
   sees only memories in the project it named, the rest are counted as `hidden`).
-- **Reflection history lives in the server process**: a restart empties "last run" and
-  history. The settings are shown, not editable (they come from the environment).
-- **Graph draws every node in one colour.** The old tab coloured by kind and had a heat
-  map (colour by recency, glow when recalled in the last 5 minutes). Kinds are counted
-  above the drawing and listed in the table; "size by times recalled" replaces the heat
-  map. Colour by kind needs a categorical palette added to the tokens and checked in
-  both themes first.
+- **Reflection** (history closed 2026-12-20): runs are kept in `reflection_runs` (last 200) with
+  their trigger and worker pid, so "last run" and history survive a restart and read the same from
+  every worker; `running` is true while any worker has a run open (under 6 h old). The settings are
+  shown, not editable (they come from the environment). Each worker runs its own scheduler loop,
+  so with 4 workers a scheduled cycle may run 4 times: the history now shows it.
+- **Graph colours nodes by kind** (closed 2026-12-20) from `--cat-1..9` (`--cat-0` is "other",
+  for a tenth kind and beyond). Every colour is at least 3:1 against `--bg` and `--surf` in both
+  themes (`TestOpsTrackC` in `tests/test_ui.py` computes it; lowest: 4.3:1 light, 6.5:1 dark).
+  Known kinds keep their colour between drawings. The legend above the drawing names each kind
+  with its count and is the key for the swatches in the tables; kinds stay in text everywhere.
+  The old heat map is not carried over: "size by times recalled" replaces it.
 - **Graph: the drawing is mouse and touch only;** keyboard and screen-reader users get
   the same nodes and edges as tables under it, and selecting a row there highlights the
   node. d3 is the old dashboard's 7.9.0 UMD file (`vendor/README.md`).
@@ -222,13 +235,19 @@ Known limits of the three pages (each is a server gap, deliberately not papered 
   live keys, groups). An admin's reach ends at its owner (`tenancy.py`), so the server does not
   say which other owners exist or how many there are.
 
-- **Activity** (ops pages) has no per-event agent: no emitter fills `agent`, so the column is
-  left out. Each refresh may reach a different worker's buffer (the image runs `--workers 4`); the page
-  says so. The old tab kept up to 500 events across polls with `since`; the new one shows the latest
-  200 per refresh.
-- **Diagnostics** cannot show worker count, per-worker uptime, database version or size, or the
-  embedding model's name: no endpoint reports them. The dedup counters are per worker since its
-  start. The old tab's advice lines (with hard-coded thresholds 0.92 and 0.80) were not carried over.
+- **Activity** (closed 2026-12-20): events go to `activity_events`, shared by every worker, written
+  in batches about once a second off the request path and pruned to the last
+  `EPIMNEME_ACTIVITY_KEEP_ROWS` (20,000) or `EPIMNEME_ACTIVITY_KEEP_DAYS` (14). `agent` is the key or
+  sign-in name, set with the owner when auth resolves the caller; jobs with no caller (scheduled
+  reflection) have none. The page keeps up to 500 events across polls (`since=` with one poll of
+  overlap, merged by id, since ids are assigned at insert by whichever worker flushes) and pages back
+  with `before=`. Counters cover the kept table (by type over 24 h). Left: there is no push (SSE)
+  feed, as before; events queued in a worker that is killed (not stopped) are lost.
+- **Diagnostics** (closed 2026-12-20): `GET /api/admin/diagnostics` (admin) gives the worker count
+  (from `/proc`: the uvicorn parent's spawned children; Linux only), the answering worker's pid,
+  uptime and pool, Postgres and pgvector versions, database size, the vector column's width, and the
+  configured embedding model, backend and dimension. Still per worker: the dedup counters. The old
+  tab's advice lines (with hard-coded thresholds 0.92 and 0.80) were not carried over.
 - **Backups**: the retention limits applied after a new backup (`EPIMNEME_BACKUP_KEEP_LAST`/`_DAYS`)
   are not exposed, so the page says older backups may be removed and names any that were.
 - **Waiting on you** treats `to:aubrey`, the sign-in name without its domain and the saved Boards

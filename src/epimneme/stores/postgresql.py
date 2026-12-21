@@ -34,6 +34,7 @@ from epimneme.core.models import (
     Relationship,
     Session,
 )
+from epimneme.stores.ops import OpsStoreMixin  # admin UI ops tables and reads
 from epimneme.tenancy import (
     ALL_OWNERS,
     DEFAULT_OWNER_ID,
@@ -48,7 +49,7 @@ from epimneme.tenancy import (
 logger = logging.getLogger(__name__)
 
 
-class PostgresStore:
+class PostgresStore(OpsStoreMixin):
     """Async PostgreSQL store with pgvector, decay, dedup, and versioning."""
 
     def __init__(
@@ -363,6 +364,8 @@ class PostgresStore:
             await conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_key_aliases_key ON key_aliases(key_id)")
             # ── end UI v2: agents and admin ──
+            # ── Admin UI ops tables (activity, reflection runs): stores/ops.py ──
+            await self._init_ops_schema(conn)
 
             # ── Schema migrations tracking ──
             await conn.execute("""

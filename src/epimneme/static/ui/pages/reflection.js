@@ -87,7 +87,8 @@ class EpReflection extends EpPage {
             <div class="card stat"><span class="num">${secs(last.duration_seconds) || '?'}</span><span class="sub">duration</span></div>
           </div>
           ${last.error ? html`<div class="state err" role="alert"><span class="what">The last run failed</span><span class="pre">${last.error}</span></div>` : nothing}`
-          : html`<div class="card"><div class="state"><span>No run since the server last started: the record is kept in memory, so a restart clears it.</span></div></div>`}
+          : html`<div class="card"><div class="state"><span>${st.history_source === 'database'
+            ? 'No run recorded yet.' : 'No run since the server last started: the record is kept in memory, so a restart clears it.'}</span></div></div>`}
       </section>
 
       <div class="split">
@@ -143,17 +144,19 @@ class EpReflection extends EpPage {
       </section>` : nothing}
 
       <section class="card" aria-labelledby="rh-h">
-        <div class="card-head"><h2 id="rh-h">History</h2><span class="muted small">the last 20 runs since the server started</span></div>
+        <div class="card-head"><h2 id="rh-h">History</h2><span class="muted small">${st.history_source === 'database'
+          ? 'the last 20 runs, from every worker, kept across restarts' : 'the last 20 runs since the server started'}</span></div>
         ${dataTable({
           label: 'Reflection history',
           rows: st.history || [],
-          empty: 'No run recorded since the server started.',
+          empty: st.history_source === 'database' ? 'No run recorded yet.' : 'No run recorded since the server started.',
           columns: [
             { label: 'Finished', cls: 'nowrap', cell: (h) => when(h.finished_at, 'not finished') },
             { label: 'Faded', cls: 'c-num', cell: (h) => count(h.gc_obsoleted || 0) },
             { label: 'Consolidated', cls: 'c-num', cell: (h) => count(h.consolidated || 0) },
             { label: 'Conflicts', cls: 'c-num', cell: (h) => count(h.conflicts_resolved || 0) },
             { label: 'Duration', cls: 'c-num', cell: (h) => secs(h.duration_seconds) },
+            { label: 'Started by', cell: (h) => (h.trigger ? html`${h.trigger}${h.pid ? html` <span class="faint mono">pid ${h.pid}</span>` : nothing}` : html`<span class="muted">?</span>`) },
             { label: 'Result', cell: (h) => (h.error ? chip('failed', 'bad', { long: true }) : chip('done', 'ok')) },
           ],
         })}

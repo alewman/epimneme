@@ -12,7 +12,9 @@ from __future__ import annotations
 import json
 import logging
 import os
+import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from typing import Any, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
@@ -256,8 +258,11 @@ async def lifespan(app: FastAPI):
 
     # Start the reflection scheduler
     from epimneme.scheduler import ReflectionScheduler
-    _reflection_scheduler = ReflectionScheduler(_manager)
+    _reflection_scheduler = ReflectionScheduler(_manager, persist=True)
     _reflection_scheduler.start()
+
+    # Admin UI track C: activity shared through the activity_events table.
+    get_activity_bus().attach(_manager.store)
 
     logger.info(
         f"Engram v{VERSION} started — "
@@ -273,6 +278,7 @@ async def lifespan(app: FastAPI):
         yield
 
     await _reflection_scheduler.stop()
+    await get_activity_bus().detach()
     await _manager.close()
     logger.info("Engram server stopped")
 
@@ -2177,7 +2183,8 @@ async def api_download_backup(
 async def api_reflection_status(auth: AuthContext = Depends(require_admin)):
     """Get the current reflection scheduler status & history."""
     scheduler = get_scheduler()
-    return scheduler.get_status()
+    # Last run and history from reflection_runs (shared, kept across restarts).
+    return await scheduler.get_status_shared()
 
 
 @app.post("/api/admin/reflection/run")
@@ -2212,6 +2219,12 @@ async def api_activity(
         types:   comma-separated event types to include (default all)
         project: filter by project name (default all)
         limit:   max events (default 200, max 500)
+        before:  event ID — only events older than this (paging back; added 2026-12-20)
+        agent:   only events caused by this key or sign-in name (added 2026-12-20)
+
+    With the shared table attached (the server), events come from every worker
+    and ``id`` is the table's; ``shared`` in the answer says which. Without it
+    (tests, a bare manager) this worker's ring buffer answers, as before.
     """
     params = request.query_params
     since = int(params.get("since", "0"))
@@ -2219,11 +2232,20 @@ async def api_activity(
     types = [t.strip() for t in types_str.split(",") if t.strip()] or None
     project = params.get("project") or None
     limit = min(int(params.get("limit", "200")), 500)
+    before = int(params.get("before", "0") or 0)
+    agent = params.get("agent") or None
 
     if project:
         auth.enforce_project_access(project)
     bus = get_activity_bus()
+    if bus.store is not None:
+        return await _activity_shared(bus, auth, since=since, before=before, types=types,
+                                      project=project, agent=agent, limit=limit)
     events = await bus.get_events(since=since, types=types, project=project, limit=limit)
+    if agent:
+        events = [e for e in events if e.get("agent") == agent]
+    if before:
+        events = [e for e in events if e["id"] < before]
     stats = await bus.get_stats()
     # A scoped key sees only events from projects in its grant; events with
     # no project (system-wide) are for admins. Before 2026-12-18 any key read
@@ -2236,8 +2258,228 @@ async def api_activity(
     return {
         "events": events,
         "stats": stats,
+        "shared": False,
         "note": "Events are ephemeral (in-memory ring buffer) and lost on restart.",
     }
+
+
+# ── Admin UI track C: shared activity, diagnostics, board thread index ───────
+# Added 2026-12-20 for the admin UI (docs/dashboard-v2.md). Store side:
+# stores/ops.py. Every route here uses the same auth as its neighbours.
+
+_WORKER_STARTED = time.time()
+
+
+async def _activity_shared(bus, auth: AuthContext, *, since: int, before: int,
+                           types, project, agent, limit: int) -> dict:
+    """/api/activity read from the activity_events table (every worker)."""
+    scoped = not (auth.role == "admin" or "*" in auth.projects)
+    store = bus.store
+    events = await store.list_activity_events(
+        owner_id=auth.owner_id, since=since, before=before, types=types,
+        project=project, agent=agent, limit=limit,
+        # A scoped key sees only its projects' events; events with no
+        # project (system-wide) are for admins, as in the buffer path.
+        projects_in=list(auth.projects) if scoped else None,
+    )
+    stats = None
+    if not scoped:
+        a = await store.activity_stats(auth.owner_id)
+        w = bus.writer_stats()
+        stats = {
+            # Same keys as the buffer's stats, read over the shared table.
+            "total_events": a["kept"],
+            "events_per_minute": round(a["last_hour"] / 60.0, 1),
+            "by_type": a["by_type_24h"],
+            "buffer_size": a["kept"],
+            "buffer_capacity": w["keep_rows"],
+            "uptime_seconds": round(time.time() - _WORKER_STARTED),
+            # Added with the table.
+            "shared": True,
+            "by_type_window": "24h",
+            "oldest": a["oldest"],
+            "keep_rows": w["keep_rows"],
+            "keep_days": w["keep_days"],
+            "worker_pid": os.getpid(),
+            "worker_queued": w["queued"],
+            "worker_dropped": w["dropped"],
+        }
+    return {
+        "events": events,
+        "stats": stats,
+        "shared": True,
+        "note": (f"Events from every worker, kept in the database: the last "
+                 f"{bus.writer_stats()['keep_rows']} or {bus.writer_stats()['keep_days']:g} days, "
+                 f"whichever is less. Written in batches about once a second."),
+    }
+
+
+def _uvicorn_workers() -> dict:
+    """How many worker processes serve this app, read from /proc. OBSERVED, Linux only.
+
+    uvicorn --workers N starts each worker with multiprocessing spawn, so a
+    worker's command line holds ``spawn_main`` and its siblings are the
+    parent's other children with the same mark. A process that is not such a
+    worker is the only one.
+    """
+    def cmdline(pid: int) -> str:
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                return f.read().replace(b"\0", b" ").decode(errors="replace")
+        except OSError:
+            return ""
+
+    me = os.getpid()
+    if "spawn_main" not in cmdline(me):
+        return {"count": 1, "how": "single process (not a spawned uvicorn worker)"}
+    ppid = os.getppid()
+    children: list[int] = []
+    try:
+        for task in os.listdir(f"/proc/{ppid}/task"):
+            with open(f"/proc/{ppid}/task/{task}/children") as f:
+                children.extend(int(p) for p in f.read().split())
+    except OSError:
+        env = os.environ.get("WEB_CONCURRENCY")
+        return {"count": int(env) if env and env.isdigit() else None,
+                "how": "WEB_CONCURRENCY" if env else "unknown: /proc children not readable"}
+    workers = [p for p in children if "spawn_main" in cmdline(p)]
+    return {"count": len(workers) or 1, "how": "the parent process's spawned children (/proc)"}
+
+
+@app.get("/api/admin/diagnostics")
+async def api_admin_diagnostics(auth: AuthContext = Depends(require_admin)):
+    """Server facts no other route reports: workers, this worker, Postgres,
+    the embedding model, the activity writer. Admin only, as /api/stats/detailed.
+    Each answer is from the worker that served it (``worker.pid``)."""
+    mgr = get_manager()
+    cfg = mgr.config
+    out: dict = {
+        "workers": _uvicorn_workers(),
+        "worker": {
+            "pid": os.getpid(),
+            "started_at": datetime.fromtimestamp(_WORKER_STARTED, timezone.utc).isoformat(),
+            "uptime_seconds": round(time.time() - _WORKER_STARTED),
+        },
+        "embedding": {
+            "enabled": bool(mgr._embeddings_enabled),
+            "backend": getattr(cfg, "embedding_backend", None),
+            "model": cfg.embedding_model,
+            "dimension": cfg.embedding_dim,
+        },
+        "activity": get_activity_bus().writer_stats(),
+        "version": VERSION,
+    }
+    try:
+        pool_stats = mgr.store.pool.get_stats()
+        out["pool"] = {k: pool_stats.get(k) for k in
+                       ("pool_min", "pool_max", "pool_size", "pool_available", "requests_waiting")}
+    except Exception:
+        out["pool"] = None
+    try:
+        out["database"] = await mgr.store.database_diagnostics()
+    except Exception as e:
+        logger.warning("diagnostics: database read failed: %s", e)
+        out["database"] = {"error": "Could not read the database facts"}
+    return out
+
+
+def _board_limits(params) -> tuple[int, int]:
+    try:
+        limit = max(1, min(int(params.get("limit", "100")), 500))
+        offset = max(0, int(params.get("offset", "0")))
+    except ValueError:
+        raise HTTPException(status_code=400, detail="limit and offset must be whole numbers")
+    return limit, offset
+
+
+async def _board_project(auth: AuthContext, project: str):
+    """Resolve a board by name with the same checks as reading it via
+    /api/memories/recent: project access, then the owner-scoped lookup."""
+    auth.enforce_project_access(project)
+    p = await get_manager().store.get_project(project)
+    if not p:
+        raise HTTPException(status_code=404, detail=f"No project named {project!r}")
+    return p
+
+
+@app.get("/api/boards/{project}/threads")
+async def api_board_threads(
+    project: str,
+    request: Request,
+    auth: AuthContext = Depends(get_auth),
+):
+    """A board's thread index, computed in SQL from the message tags.
+
+    Query params:
+        state:  open | done | all (default all)
+        wait:   only open threads whose latest message is to:<wait>
+        thread: only this thread slug ("-" for messages with no thread: tag)
+        limit:  default 100, max 500; offset: default 0
+
+    Threads are most recently active first. ``waiting`` (who open threads
+    wait on), ``open`` and ``messages`` cover the whole board, not the page.
+    The reading is the boards convention in docs/dashboard-v2.md.
+    """
+    params = request.query_params
+    state = params.get("state") or "all"
+    if state not in ("open", "done", "all"):
+        raise HTTPException(status_code=400, detail="state must be open, done or all")
+    limit, offset = _board_limits(params)
+    p = await _board_project(auth, project)
+    index = await get_manager().store.board_threads(
+        p.id, state=state, wait=params.get("wait") or None,
+        thread=params.get("thread") or None, limit=limit, offset=offset)
+    return {"project": p.name, "log_mode": bool(getattr(p, "log_mode", False)),
+            "limit": limit, "offset": offset, **index}
+
+
+@app.get("/api/boards/{project}/messages")
+async def api_board_messages(
+    project: str,
+    request: Request,
+    auth: AuthContext = Depends(get_auth),
+):
+    """One thread's messages, oldest first, in the shape of /api/memories/recent.
+
+    Query params: thread (required; "-" for no thread: tag), limit (default 100,
+    max 500), offset.
+    """
+    params = request.query_params
+    thread = params.get("thread")
+    if not thread:
+        raise HTTPException(status_code=400, detail="thread is required")
+    limit, offset = _board_limits(params)
+    p = await _board_project(auth, project)
+    store = get_manager().store
+    rows = await store.board_messages(p.id, thread, limit=limit, offset=offset)
+    memories = [store._row_to_memory(r) for r in rows]
+    return {
+        "project": p.name,
+        "thread": thread,
+        "memories": [
+            {
+                "id": m.id,
+                "kind": m.kind.value,
+                "content": m.content,
+                "subject": m.subject,
+                "project_id": m.project_id,
+                "session_id": m.session_id,
+                "confidence": m.confidence,
+                "tags": m.tags,
+                "version": m.version,
+                "version_of": m.version_of,
+                "created_at": m.created_at.isoformat() if m.created_at else None,
+                "written_by": m.written_by,
+                "pinned": m.pinned,
+            }
+            for m in memories
+        ],
+        "count": len(memories),
+        "limit": limit,
+        "offset": offset,
+    }
+
+# ── end admin UI track C ─────────────────────────────────────────────────────
 
 
 # ── MCP Server (SSE transport) ──────────────────────────────────────────────

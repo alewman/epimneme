@@ -23,6 +23,11 @@
   --warn: #8A4B00; --warn-bg: #FCEFD9;
   --ok: #1F6B45; --ok-bg: #E2F3EA;
   --bad: #A82A2A; --bad-bg: #FBE9E7;
+  /* Categorical palette (graph kinds). Each is at least 3:1 against --bg and
+     --surf in its theme: tests/test_ui.py checks it. --cat-0 is "other". */
+  --cat-0: #6B7280; --cat-1: #2F5FD0; --cat-2: #B85400; --cat-3: #2E7D32;
+  --cat-4: #C2334D; --cat-5: #7B4CC2; --cat-6: #00808C; --cat-7: #8D5B2E;
+  --cat-8: #B03A8C; --cat-9: #6B7A00;
   --sans: 'IBM Plex Sans', system-ui, -apple-system, 'Segoe UI', sans-serif;
   --mono: 'IBM Plex Mono', ui-monospace, 'SF Mono', Menlo, Consolas, monospace;
 }
@@ -38,6 +43,9 @@
     --warn: #F2B866; --warn-bg: #33260F;
     --ok: #7FD1A4; --ok-bg: #12301F;
     --bad: #F19A93; --bad-bg: #3A1A18;
+    --cat-0: #9AA1AE; --cat-1: #7EA2FF; --cat-2: #F29A4A; --cat-3: #6CCB7A;
+    --cat-4: #F2789A; --cat-5: #B795F5; --cat-6: #4FC8D3; --cat-7: #D2A273;
+    --cat-8: #E98BD0; --cat-9: #BCC94A;
   }
 }
 :root[data-theme=dark] {
@@ -49,6 +57,9 @@
   --warn: #F2B866; --warn-bg: #33260F;
   --ok: #7FD1A4; --ok-bg: #12301F;
   --bad: #F19A93; --bad-bg: #3A1A18;
+  --cat-0: #9AA1AE; --cat-1: #7EA2FF; --cat-2: #F29A4A; --cat-3: #6CCB7A;
+  --cat-4: #F2789A; --cat-5: #B795F5; --cat-6: #4FC8D3; --cat-7: #D2A273;
+  --cat-8: #E98BD0; --cat-9: #BCC94A;
 }
 
 * { box-sizing: border-box; }
@@ -269,7 +280,8 @@ dialog.dlg label + .secret { display: block; }
 /* Reflection: the last run's log */
 .refl-log { margin: 0; max-height: 360px; overflow: auto; padding: 10px 12px; border-radius: 6px;
   background: var(--sunk); color: var(--ink); }
-/* Graph: one colour for every node (kind is in the table and the title, not in a hue);
+/* Graph: nodes are coloured by kind (--cat-*, the legend is the key, and the
+   kind is also in the legend's text, the tables and each node's title);
    a selected node and its neighbours stand out, the rest recede. */
 .g-num { width: 90px; }
 .graph-canvas { min-height: 380px; }
@@ -277,7 +289,16 @@ dialog.dlg label + .secret { display: block; }
   cursor: grab; touch-action: none; }
 .graph-link { stroke: var(--line2); stroke-opacity: .7; }
 .graph-arrow { fill: var(--line2); }
-.graph-node { fill: var(--accent); stroke: var(--surf); stroke-width: 1.5px; cursor: pointer; }
+.graph-node { fill: var(--cat-0); stroke: var(--surf); stroke-width: 1.5px; cursor: pointer; }
+.graph-node.cat-1 { fill: var(--cat-1); } .graph-node.cat-2 { fill: var(--cat-2); } .graph-node.cat-3 { fill: var(--cat-3); }
+.graph-node.cat-4 { fill: var(--cat-4); } .graph-node.cat-5 { fill: var(--cat-5); } .graph-node.cat-6 { fill: var(--cat-6); }
+.graph-node.cat-7 { fill: var(--cat-7); } .graph-node.cat-8 { fill: var(--cat-8); } .graph-node.cat-9 { fill: var(--cat-9); }
+.swatch { display: inline-block; flex: none; width: 10px; height: 10px; border-radius: 50%; background: var(--cat-0); }
+.swatch.cat-1 { background: var(--cat-1); } .swatch.cat-2 { background: var(--cat-2); } .swatch.cat-3 { background: var(--cat-3); }
+.swatch.cat-4 { background: var(--cat-4); } .swatch.cat-5 { background: var(--cat-5); } .swatch.cat-6 { background: var(--cat-6); }
+.swatch.cat-7 { background: var(--cat-7); } .swatch.cat-8 { background: var(--cat-8); } .swatch.cat-9 { background: var(--cat-9); }
+.legend { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.legend li, .kind-key { display: inline-flex; align-items: center; gap: 6px; }
 .graph-label { fill: var(--ink); font-family: var(--sans); font-size: 10px; pointer-events: none; }
 .graph-elabel { fill: var(--ink3); font-family: var(--mono); font-size: 8px; pointer-events: none; }
 .graph-svg.has-sel .graph-node, .graph-svg.has-sel .graph-label, .graph-svg.has-sel .graph-elabel { opacity: .25; }
