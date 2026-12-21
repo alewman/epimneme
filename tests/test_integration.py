@@ -1179,3 +1179,83 @@ class TestBoardThreadIndex:
         assert [r["content"] for r in await store.board_messages(p.id, "-")] == ["no thread"]
         assert len(await store.board_messages(p.id, "alpha", limit=2, offset=2)) == 1
         assert await store.board_messages(p.id, "nope") == []
+
+
+# ── Reflection keeps to one project at a time (found 2026-12-20) ─────────────
+
+
+class TestReflectionStaysInOneProject:
+    async def test_consolidation_never_crosses_projects_or_touches_boards(self, store: PostgresStore):
+        """The old "memories with no project" pass called find_similar_clusters
+        with project_id=None, which since owners means every project of the
+        owner: it pooled a board's messages and other projects' memories into
+        one cluster. Each cluster must now come from a single project, and a
+        log-mode project is never clustered."""
+        from unittest.mock import AsyncMock, MagicMock
+
+        from epimneme.reflection import ReflectionConfig, ReflectionEngine
+
+        vec = [0.0] * 384
+        vec[7] = 1.0   # a direction no other test uses
+        board = await store.create_project(Project(name="refl-board", log_mode=True))
+        pa = await store.create_project(Project(name="refl-a"))
+        pb = await store.create_project(Project(name="refl-b"))
+        seeded = {}
+        for p, n in ((board, 4), (pa, 2), (pb, 2)):
+            for i in range(n):
+                m = await store.store_memory(
+                    Memory(kind=MemoryKind.OBSERVATION, project_id=p.id,
+                           content=f"refl {p.name} note {i}", tags=["msg", "thread:t"]),
+                    embedding=vec)
+                seeded[m.id] = p.id
+
+        mgr = MagicMock()
+        mgr.store = store
+        engine = ReflectionEngine(mgr, ReflectionConfig())
+        seen: list[list[Memory]] = []
+
+        async def record(cluster, project_id):
+            seen.append(cluster)
+            return False
+        engine._merge_cluster = AsyncMock(side_effect=record)
+        await engine._phase_consolidate()
+
+        ours = [[m for m in c if m.id in seeded] for c in seen]
+        ours = [c for c in ours if c]
+        for c in ours:
+            assert len({seeded[m.id] for m in c}) == 1, "a cluster crossed projects"
+            assert all(seeded[m.id] != board.id for m in c), "a board was clustered"
+        # Two per normal project is below the default cluster size of 3, and
+        # the board is skipped, so none of these may be clustered at all.
+        assert ours == []
+
+    async def test_only_one_worker_runs_a_cycle(self, store: PostgresStore):
+        """Each worker has its own scheduler; the advisory lock lets one cycle
+        run at a time across them. A second scheduler skips while one runs."""
+        import asyncio
+        from unittest.mock import MagicMock, patch
+        from epimneme.core.config import EngramConfig
+        from epimneme.reflection import ReflectionResult
+        from epimneme.scheduler import ReflectionScheduler
+        await _truncate_ops(store)
+        mgr = MagicMock()
+        mgr.config = EngramConfig(pg_host="x", pg_user="x", pg_password="x", pg_database="x",
+                                  embeddings_enabled=False)
+        mgr.store = store
+        inside, release = asyncio.Event(), asyncio.Event()
+        with patch("epimneme.scheduler.ReflectionEngine") as engine:
+            async def run():
+                inside.set()
+                await release.wait()
+                return ReflectionResult(gc_obsoleted=1, started_at=_now(), finished_at=_now())
+            engine.return_value.run = run
+            first = asyncio.create_task(ReflectionScheduler(mgr, persist=True).run_now("scheduled"))
+            await asyncio.wait_for(inside.wait(), 5)
+            second = await ReflectionScheduler(mgr, persist=True).run_now("scheduled")
+            assert "another worker" in (second.error or "")
+            release.set()
+            assert (await first).error is None
+            # The lock is free again afterwards.
+            inside.clear(); release.set()
+            assert (await ReflectionScheduler(mgr, persist=True).run_now()).error is None
+        assert len(await store.list_reflection_runs()) == 2   # the skipped one is not recorded

@@ -28,7 +28,12 @@ from typing import TYPE_CHECKING, Optional
 from epimneme.activity import EventType, get_activity_bus
 from epimneme.core.models import Memory, MemoryKind
 from epimneme.decay import calculate_retrievability
-from epimneme.tenancy import ALL_OWNERS
+from epimneme.tenancy import (
+    ALL_OWNERS,
+    GLOBAL_PROJECT_NAME,
+    reset_current_owner,
+    set_current_owner,
+)
 
 if TYPE_CHECKING:
     from epimneme.manager import MemoryManager
@@ -198,7 +203,14 @@ class ReflectionEngine:
 
         # Get projects to process
         # GC is maintenance, not a request: it must see every tenant.
-        projects = await store.list_projects(owner_id=ALL_OWNERS)
+        # Every project of every owner, each owner's ``__global__`` included,
+        # one project at a time. There used to be a second pass "for memories
+        # with no project" that called find_similar_clusters(project_id=None),
+        # but since owners exist None means "every project of the owner": that
+        # pass clustered across projects, boards included, and filed the merge
+        # in no project (found 2026-12-20). Each owner's global project is now
+        # just one more project in this loop.
+        projects = await store.list_projects(owner_id=ALL_OWNERS, include_global=True)
         total_consolidated = 0
 
         for project in projects:
@@ -210,35 +222,26 @@ class ReflectionEngine:
             if project.log_mode:
                 continue
 
-            clusters = await store.find_similar_clusters(
-                project_id=project.id,
-                similarity_threshold=config.consolidation_similarity,
-                min_cluster_size=config.min_cluster_size,
-                limit=config.max_consolidations_per_run - total_consolidated,
-            )
+            # The merged memory is written through the manager, which resolves
+            # projects inside the current owner: act as this project's owner.
+            token = set_current_owner(project.owner_id)
+            try:
+                clusters = await store.find_similar_clusters(
+                    project_id=project.id,
+                    similarity_threshold=config.consolidation_similarity,
+                    min_cluster_size=config.min_cluster_size,
+                    limit=config.max_consolidations_per_run - total_consolidated,
+                )
 
-            for cluster_memories in clusters:
-                if total_consolidated >= config.max_consolidations_per_run:
-                    break
-
-                merged = await self._merge_cluster(cluster_memories, project.id)
-                if merged:
-                    total_consolidated += 1
-
-        # Also process memories with no project
-        if total_consolidated < config.max_consolidations_per_run:
-            clusters = await store.find_similar_clusters(
-                project_id=None,
-                similarity_threshold=config.consolidation_similarity,
-                min_cluster_size=config.min_cluster_size,
-                limit=config.max_consolidations_per_run - total_consolidated,
-            )
-            for cluster_memories in clusters:
-                if total_consolidated >= config.max_consolidations_per_run:
-                    break
-                merged = await self._merge_cluster(cluster_memories, None)
-                if merged:
-                    total_consolidated += 1
+                for cluster_memories in clusters:
+                    if total_consolidated >= config.max_consolidations_per_run:
+                        break
+                    target = None if project.name == GLOBAL_PROJECT_NAME else project.id
+                    merged = await self._merge_cluster(cluster_memories, target)
+                    if merged:
+                        total_consolidated += 1
+            finally:
+                reset_current_owner(token)
 
         return total_consolidated
 

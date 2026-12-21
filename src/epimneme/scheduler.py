@@ -24,6 +24,12 @@ logger = logging.getLogger("engram.scheduler")
 # Maximum run history entries kept in memory
 _MAX_HISTORY = 50
 
+# Postgres advisory-lock key held while a cycle runs. Every uvicorn worker runs
+# its own scheduler loop; the lock makes sure only one cycle runs at a time
+# across all of them (2026-12-20: two cycles at once could merge the same
+# cluster twice). Any fixed 64-bit number works; this is "refl" in ASCII.
+_LOCK_KEY = 0x7265666C
+
 
 class ReflectionScheduler:
     """Manages the periodic reflection background task."""
@@ -105,6 +111,33 @@ class ReflectionScheduler:
             logger.warning(f"Could not record the reflection run result: {e}")
 
     async def _execute_cycle(self, trigger: str = "scheduled") -> ReflectionResult:
+        """Run one cycle, unless another worker is running one already.
+
+        The lock is a session-level advisory lock on a connection of its own
+        (not from the pool, which the cycle itself needs), held in autocommit
+        for the length of the cycle. If the connection closes, Postgres frees
+        the lock.
+        """
+        if not self._persist:
+            return await self._execute_cycle_locked(trigger)
+        import psycopg
+
+        async with await psycopg.AsyncConnection.connect(
+                self.manager.store.dsn, autocommit=True) as conn:
+            row = await (await conn.execute(
+                "SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))).fetchone()
+            if not row[0]:
+                logger.info(f"Reflection ({trigger}) skipped: another worker is running a cycle")
+                now = datetime.now(timezone.utc)
+                return ReflectionResult(
+                    error="A reflection cycle is already running in another worker",
+                    started_at=now, finished_at=now)
+            try:
+                return await self._execute_cycle_locked(trigger)
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+
+    async def _execute_cycle_locked(self, trigger: str = "scheduled") -> ReflectionResult:
         """Run one reflection cycle and record the result."""
         self._running = True
         run_id = await self._record_start(trigger)
