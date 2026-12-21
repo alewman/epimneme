@@ -5,6 +5,10 @@
 // The dedup counters live in each worker process's memory since it started,
 // so with several workers a refresh may show another worker's counts. The
 // page says so instead of adding them up.
+//
+// /api/admin/diagnostics (admin) adds what nothing else reports: the worker
+// count, the answering worker's pid and uptime, the Postgres version and
+// database size, the connection pool, and the embedding model and dimension.
 import { html, nothing } from '../vendor/lit-core.min.js';
 import { api } from '../api.js';
 import { EpPage, Resource } from '../page.js';
@@ -13,6 +17,19 @@ import { chip, count, dataTable, resourceView } from '../ui.js';
 
 const POLL_MS = 10000;
 const pct = (n, of) => (of > 0 ? `${((n / of) * 100).toFixed(1)}%` : '—');
+const bytes = (n) => {
+  if (typeof n !== 'number') return '?';
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let i = 0; let v = n;
+  while (v >= 1024 && i < units.length - 1) { v /= 1024; i += 1; }
+  return `${v.toFixed(i ? 1 : 0)} ${units[i]}`;
+};
+const span = (s) => {
+  if (typeof s !== 'number') return '?';
+  if (s >= 86400) return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`;
+  if (s >= 3600) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`;
+  return `${Math.floor(s / 60)} min`;
+};
 
 class EpDiagnostics extends EpPage {
   constructor() {
@@ -20,6 +37,7 @@ class EpDiagnostics extends EpPage {
     this.health = new Resource(this);
     this.stats = new Resource(this);
     this.detailed = new Resource(this);   // admin only
+    this.diag = new Resource(this);       // admin only
   }
 
   connectedCallback() {
@@ -40,6 +58,52 @@ class EpDiagnostics extends EpPage {
     }, opts);
     this.stats.load(() => api('/api/stats', { signal }), opts);
     this.detailed.load(() => api('/api/stats/detailed', { signal }), opts);
+    this.diag.load(() => api('/api/admin/diagnostics', { signal }), opts);
+  }
+
+  _adminOnly(res, what) {
+    return res.state === 'error' && res.error.denied
+      ? html`<p class="muted">${what} are for admin keys.</p>` : null;
+  }
+
+  _process() {
+    return html`<section class="card card-pad" aria-labelledby="dg-proc">
+      <h2 id="dg-proc">Workers</h2>
+      ${this._adminOnly(this.diag, 'Worker facts') || resourceView(this.diag, (g) => html`<div class="pairs">
+        <div><span class="muted">Worker processes</span><span>${g.workers.count ?? 'unknown'}</span></div>
+        <div><span class="muted">This answer from</span><span class="mono">pid ${g.worker.pid}</span></div>
+        <div><span class="muted">That worker up for</span><span title=${g.worker.started_at}>${span(g.worker.uptime_seconds)}</span></div>
+        ${g.pool ? html`<div><span class="muted">Its connections</span><span>${count(g.pool.pool_size)} open, ${count(g.pool.pool_available)} idle, of ${count(g.pool.pool_max)}</span></div>
+          ${g.pool.requests_waiting ? html`<div><span class="muted">Waiting for one</span><span>${chip(count(g.pool.requests_waiting), 'warn')}</span></div>` : nothing}` : nothing}
+        ${g.activity && g.activity.shared ? html`<div><span class="muted">Activity events it dropped</span><span>${g.activity.dropped
+          ? chip(count(g.activity.dropped), 'warn') : '0'}</span></div>` : nothing}
+      </div>
+      <p class="muted small">Workers counted by: ${g.workers.how}. Each refresh may be answered by another worker.</p>`,
+      { label: 'Reading the workers' })}
+    </section>`;
+  }
+
+  _database() {
+    return html`<section class="card card-pad" aria-labelledby="dg-db">
+      <h2 id="dg-db">Database and embeddings</h2>
+      ${this._adminOnly(this.diag, 'Database facts') || resourceView(this.diag, (g) => {
+        const db = g.database || {};
+        const e = g.embedding || {};
+        const mismatch = db.embedding_column_dim && e.dimension && db.embedding_column_dim !== e.dimension;
+        return html`<div class="pairs">
+          ${db.error ? html`<div><span class="muted">Database</span><span>${chip(db.error, 'bad', { long: true })}</span></div>` : html`
+            <div><span class="muted">PostgreSQL</span><span class="mono">${db.version}</span></div>
+            <div><span class="muted">pgvector</span><span class="mono">${db.pgvector || 'not installed'}</span></div>
+            <div><span class="muted">Database size</span><span><span class="mono">${db.name}</span> ${bytes(db.size_bytes)}</span></div>`}
+          <div><span class="muted">Embedding model</span><span class="mono wrap-any">${e.model || '?'}</span></div>
+          <div><span class="muted">Backend</span><span>${e.backend || '?'} ${e.enabled ? chip('on', 'ok') : chip('off', 'warn')}</span></div>
+          <div><span class="muted">Dimension</span><span>${e.dimension ?? '?'}${db.embedding_column_dim
+            ? html` <span class="muted">(vector column ${db.embedding_column_dim})</span>` : nothing}</span></div>
+        </div>
+        ${mismatch ? html`<p role="alert">${chip('mismatch', 'bad')} The configured dimension differs from the vector column's width: writes with vectors will fail.</p>` : nothing}
+        <p class="muted small">The model is the configured one; whether it loaded shows as Embeddings under Server.</p>`;
+      }, { label: 'Reading the database' })}
+    </section>`;
   }
 
   _health() {
@@ -140,13 +204,7 @@ class EpDiagnostics extends EpPage {
         <h1>Diagnostics</h1>
         <span class="muted">Read-only; refreshes every ${POLL_MS / 1000} s</span>
       </div>
-      <div class="ops-grid">${this._health()}${this._totals()}
-        <section class="card card-pad" aria-labelledby="dg-gap">
-          <h2 id="dg-gap">Not reported by the server</h2>
-          <p class="muted prose">The server does not expose its worker count, uptime per worker, database version or size,
-            connection pool, or which embedding model is loaded, so this page cannot show them.</p>
-        </section>
-      </div>
+      <div class="ops-grid">${this._health()}${this._totals()}${this._process()}${this._database()}</div>
       <div class="split">${this._dedup()}${this._kinds()}</div>
     </div>`;
   }

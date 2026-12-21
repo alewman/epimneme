@@ -8,11 +8,17 @@
 // Imported as a module it sets globalThis.d3. It draws with setAttribute and
 // textContent; the few styles it sets go through element.style, which the
 // policy (style-src 'self') allows. Colours come from classes in styles.css.
+//
+// Nodes are coloured by kind from the categorical tokens --cat-1..9 (--cat-0
+// is "other"); each is checked at 3:1 or more against the drawing's
+// background in both themes (tests/test_ui.py). Colour is never the only cue:
+// the legend names each kind, the tables give it in text, and so does each
+// node's title.
 import { html, nothing } from '../vendor/lit-core.min.js';
 import { api } from '../api.js';
 import { EpPage, Resource } from '../page.js';
 import { href, setQuery } from '../router.js';
-import { chip, when, count, truncate, dataTable, resourceView, empty } from '../ui.js';
+import { when, count, truncate, dataTable, resourceView, empty } from '../ui.js';
 
 let d3Promise = null;
 function loadD3() {
@@ -30,6 +36,32 @@ const LOAD_KEYS = ['mode', 'project', 'limit', 'threshold'];
 const clampInt = (v, lo, hi, dflt) => { const n = parseInt(v, 10); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt; };
 const clampNum = (v, lo, hi, dflt) => { const n = parseFloat(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : dflt; };
 const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+// Known kinds keep their colour from one drawing to the next (EntityKind and
+// MemoryKind in core/models.py); any other kind takes a free colour in order
+// of how common it is, and past nine kinds the rest share --cat-0 ("other").
+const FIXED = {
+  project: 1, file: 2, module: 3, concept: 4, tool: 5, person: 6, library: 7, config: 8, command: 9,
+  fact: 1, decision: 2, procedure: 3, pattern: 4, preference: 5, observation: 6, issue: 7,
+};
+/** [{kind, count, slot}] most common first, and a kind -> slot map. */
+export function kindSlots(nodes) {
+  const counts = new Map();
+  for (const n of nodes) counts.set(n.kind, (counts.get(n.kind) || 0) + 1);
+  const kinds = [...counts.entries()].sort((a, b) => b[1] - a[1] || String(a[0]).localeCompare(String(b[0])));
+  const slot = new Map();
+  const used = new Set();
+  for (const [k] of kinds) if (FIXED[k]) { slot.set(k, FIXED[k]); used.add(FIXED[k]); }
+  let next = 1;
+  for (const [k] of kinds) {
+    if (slot.has(k)) continue;
+    while (used.has(next) && next <= 9) next += 1;
+    slot.set(k, next <= 9 ? next : 0);
+    if (next <= 9) used.add(next);
+  }
+  return { legend: kinds.map(([kind, count]) => ({ kind, count, slot: slot.get(kind) })), slot };
+}
+const kindKey = (slots, kind) => html`<span class="kind-key"><span class="swatch cat-${slots.slot.get(kind) ?? 0}" aria-hidden="true"></span>${kind}</span>`;
 
 class EpGraph extends EpPage {
   constructor() {
@@ -78,7 +110,7 @@ class EpGraph extends EpPage {
       const nodes = data.nodes || [];
       const ids = new Set(nodes.map((n) => n.id));
       const edges = (data.edges || []).filter((e) => ids.has(e.source) && ids.has(e.target));
-      return { d3, mode, nodes, edges, stats: data.stats || {} };
+      return { d3, mode, nodes, edges, stats: data.stats || {}, slots: kindSlots(nodes) };
     });
   }
 
@@ -107,7 +139,7 @@ class EpGraph extends EpPage {
     return (n) => Math.min(18, Math.max(5, (n.weight || 0) * 1.5 + 4));
   }
 
-  _draw({ d3, mode, nodes: rawNodes, edges }, el) {
+  _draw({ d3, mode, nodes: rawNodes, edges, slots }, el) {
     if (this._sim) this._sim.stop();
     el.replaceChildren();
     const width = el.clientWidth || 800;
@@ -158,7 +190,7 @@ class EpGraph extends EpPage {
       ? g.append('g').selectAll('text').data(links).join('text').attr('class', 'graph-elabel').attr('text-anchor', 'middle').text((d) => d.relation)
       : null;
     const node = g.append('g').selectAll('circle').data(nodes).join('circle')
-      .attr('class', 'graph-node')
+      .attr('class', (d) => `graph-node cat-${slots.slot.get(d.kind) ?? 0}`)
       .attr('r', r)
       .on('click', (e, d) => { e.stopPropagation(); setQuery({ sel: this.query.sel === d.id ? '' : d.id }, { replace: true }); })
       .call(d3.drag()
@@ -258,7 +290,7 @@ class EpGraph extends EpPage {
     const near = d.edges.filter((e) => e.source === id || e.target === id).length;
     return html`<dl class="kv">
         <dt>Name</dt><dd class="mono">${n.name}</dd>
-        <dt>Kind</dt><dd>${chip(n.kind)}</dd>
+        <dt>Kind</dt><dd>${kindKey(d.slots, n.kind)}</dd>
         ${d.mode === 'entities' ? html`<dt>Project</dt><dd>${proj ? html`<span class="mono">${proj}</span>` : html`<span class="muted">none</span>`}</dd>` : nothing}
         <dt>Edges shown</dt><dd>${near}</dd>
         <dt>Recalled</dt><dd>${count(n.access_count || 0)} times${d.mode === 'entities' ? ' (its linked memories, summed)' : ''}</dd>
@@ -283,7 +315,7 @@ class EpGraph extends EpPage {
           columns: [
             { label: 'Name', cell: (n) => html`<button class="linkbtn mono" type="button" aria-pressed=${String(n.id === sel)}
               @click=${() => setQuery({ sel: n.id === sel ? '' : n.id }, { replace: true })}>${truncate(n.name, 80)}</button>` },
-            { label: 'Kind', cell: (n) => n.kind },
+            { label: 'Kind', cell: (n) => kindKey(d.slots, n.kind) },
             { label: 'Edges', cls: 'c-num', cell: (n) => count(n.weight || d.edges.filter((e) => e.source === n.id || e.target === n.id).length) },
             { label: 'Recalled', cls: 'c-num', cell: (n) => count(n.access_count || 0) },
           ],
@@ -310,16 +342,20 @@ class EpGraph extends EpPage {
         ? 'No memory pairs here are that alike. Lower the similarity, or pick another project.'
         : 'No entities here to draw. Pick another project, or let the agents track some first.')}</section>`;
     }
-    const kinds = Object.entries(d.stats.kinds || {}).sort((a, b) => b[1] - a[1]);
     const rels = Object.entries(d.stats.relations || {}).sort((a, b) => b[1] - a[1]).slice(0, 5);
     return html`
       <div class="row small muted">
         <span>${count(d.nodes.length)} nodes, ${count(d.edges.length)} edges${d.mode === 'similarity' ? `, similarity at least ${d.stats.threshold ?? ''}` : ''}.</span>
-        ${kinds.length ? html`<span class="row tight">${kinds.map(([k, n]) => chip(`${k} ${n}`))}</span>` : nothing}
         ${rels.length ? html`<span>Most common relations: ${rels.map(([k, n]) => `${k} (${n})`).join(', ')}</span>` : nothing}
       </div>
       <div class="split">
         <section class="card pane-main" aria-label="Drawing">
+          <div class="card-pad">
+            <h2 class="sr" id="g-legend-h">Colour key: node kinds</h2>
+            <ul class="legend small" aria-labelledby="g-legend-h">${d.slots.legend.map((k) => html`<li>
+              <span class="swatch cat-${k.slot}" aria-hidden="true"></span><span>${k.kind}</span> <span class="faint">${count(k.count)}</span></li>`)}
+            </ul>
+          </div>
           <div class="graph-canvas"></div>
           <div class="card-foot"><span>Drag to pan, scroll or pinch to zoom, drag a node to move it, click one to select it.</span></div>
         </section>

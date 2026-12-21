@@ -112,6 +112,30 @@ export function buildThreads(memories) {
   return threads;
 }
 
+/**
+ * One row of the server's thread index (GET /api/boards/{project}/threads),
+ * in the shape buildThreads gives, without the messages. The server reads
+ * the tags by the same rules (stores/ops.py board_threads); the one
+ * difference is subject: the latest non-empty subject, else the first line
+ * of the first message.
+ */
+export function threadFromIndex(row) {
+  return {
+    slug: row.slug,
+    subject: row.subject || '',
+    count: row.count || 0,
+    firstAt: row.first_at || null,
+    lastAt: row.last_at || null,
+    done: !!row.done,
+    afterDone: row.after_done || 0,
+    waits: row.waits || [],
+    people: row.people || [],
+    hasFile: !!row.has_file,
+    kind: row.kind || null,
+    lastFrom: row.last_from || null,
+  };
+}
+
 /** state: 'open' | 'done' | 'all'; wait: a name, or '' for anyone. */
 export function filterThreads(threads, { state = 'open', wait = '' } = {}) {
   return threads.filter((t) => (state === 'all' || (state === 'done') === t.done)
