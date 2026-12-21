@@ -276,7 +276,9 @@ class TestKeyOwnership:
     async def test_rotation_keeps_the_owner(self, store: PostgresStore):
         name = f"k-{uuid.uuid4().hex[:8]}"
         await store.create_api_key(name=name, projects=["p"], owner_id=OWNER_B)
-        raw = await store.cycle_api_key(name)
+        # Cycled by owner B's own admin: another owner cannot (review 2026-12-20).
+        assert await store.cycle_api_key(name, owner_id=OWNER_A) is None
+        raw = await store.cycle_api_key(name, owner_id=OWNER_B)
         assert (await store.validate_api_key(raw))["owner_id"] == OWNER_B
 
 

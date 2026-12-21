@@ -1211,7 +1211,6 @@ class MemoryManager:
         if not memory:
             return f"Memory {memory_id} not found"
 
-        content_preview = memory.content[:200]
         deleted = await self.store.hard_delete_memory(memory_id)
         if not deleted:
             return f"Memory {memory_id} could not be deleted"
@@ -1227,7 +1226,9 @@ class MemoryManager:
             EventType.FORGET,
             f"Hard-deleted {memory_id[:8]}…: {reason[:60] or 'no reason'}",
             project=proj_name,
-            detail=content_preview,
+            # No preview: the activity feed is kept for days, and this memory
+            # was deleted so that its text is gone (Fable review 2026-12-20).
+            detail=None,
             memory_id=memory_id,
         )
 

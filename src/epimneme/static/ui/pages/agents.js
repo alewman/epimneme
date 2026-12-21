@@ -9,7 +9,7 @@ import { api } from '../api.js';
 import { EpPage, Resource } from '../page.js';
 import { href, setQuery } from '../router.js';
 import { chip, when, dataTable, resourceView, toast, empty, confirmDialog } from '../ui.js';
-import { loadKeysAndGroups, keyState, roleChip, isRevoked, cycleKey, revokeKey, groupPicker, setGroup } from '../keys-shared.js';
+import { loadKeysAndGroups, keyState, roleChip, isRevoked, cycleKey, revokeKey, groupPicker } from '../keys-shared.js';
 
 const splitList = (s) => String(s || '').split(/[\s,]+/).map((x) => x.trim()).filter(Boolean);
 
@@ -122,8 +122,12 @@ class EpAgents extends EpPage {
     }
     this._busy = true;
     try {
-      await api(`/api/admin/groups/${encodeURIComponent(g.name)}/projects`, { method: 'PUT', body: { projects: next } });
-      toast(`Group ${g.name} now holds ${next.length} project${next.length === 1 ? '' : 's'}`);
+      // Send only what changed (PATCH, applied under a row lock), so a
+      // project a member claimed since this form was filled is kept.
+      const res = await api(`/api/admin/groups/${encodeURIComponent(g.name)}/projects`,
+        { method: 'PATCH', body: { add: added, remove: removed } });
+      const n = (res && res.projects ? res.projects : next).length;
+      toast(`Group ${g.name} now holds ${n} project${n === 1 ? '' : 's'}`);
       setQuery({ editgroup: '' }, { replace: true });
       await this._load(true);
     } catch (err) {
@@ -199,10 +203,10 @@ class EpAgents extends EpPage {
     if (!ok) return;
     this._busy = true;
     try {
-      for (const k of members) {
-        if (!(await setGroup(k, null))) { await this._load(true); return; }
-      }
-      await api(`/api/admin/groups/${encodeURIComponent(g.name)}`, { method: 'DELETE' });
+      // One request: the server takes the members out and deletes the group
+      // in a single transaction, so a failure leaves nothing half done.
+      await api(`/api/admin/groups/${encodeURIComponent(g.name)}${names.length ? '?force=true' : ''}`,
+        { method: 'DELETE' });
       toast(`Group ${g.name} deleted`);
       setQuery({ editgroup: '', renamegroup: '' }, { replace: true });
       await this._load(true);

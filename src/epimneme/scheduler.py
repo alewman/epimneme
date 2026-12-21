@@ -27,8 +27,8 @@ _MAX_HISTORY = 50
 # Postgres advisory-lock key held while a cycle runs. Every uvicorn worker runs
 # its own scheduler loop; the lock makes sure only one cycle runs at a time
 # across all of them (2026-12-20: two cycles at once could merge the same
-# cluster twice). Any fixed 64-bit number works; this is "refl" in ASCII.
-_LOCK_KEY = 0x7265666C
+# cluster twice). The shared history reads it to say whether a run is live.
+from epimneme.stores.ops import _REFLECTION_LOCK_KEY as _LOCK_KEY  # noqa: E402
 
 
 class ReflectionScheduler:
@@ -126,6 +126,12 @@ class ReflectionScheduler:
                 self.manager.store.dsn, autocommit=True) as conn:
             row = await (await conn.execute(
                 "SELECT pg_try_advisory_lock(%s)", (_LOCK_KEY,))).fetchone()
+            if row[0] and trigger == "scheduled" and await self._ran_recently():
+                await conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
+                logger.info("Scheduled reflection skipped: another worker ran one recently")
+                now = datetime.now(timezone.utc)
+                return ReflectionResult(error="skipped: a cycle ran recently in another worker",
+                                        started_at=now, finished_at=now)
             if not row[0]:
                 logger.info(f"Reflection ({trigger}) skipped: another worker is running a cycle")
                 now = datetime.now(timezone.utc)
@@ -137,8 +143,35 @@ class ReflectionScheduler:
             finally:
                 await conn.execute("SELECT pg_advisory_unlock(%s)", (_LOCK_KEY,))
 
+    async def _ran_recently(self) -> bool:
+        """True if any worker finished a cycle within 90% of the interval.
+
+        Each worker sleeps a full interval after its own attempt, so without
+        this the worker that ran wakes later than those that skipped, finds
+        the lock free and runs again, and the offsets grow until every worker
+        runs its own cycle per interval (Fable review 2026-12-20)."""
+        try:
+            runs = await self.manager.store.list_reflection_runs(limit=5)
+        except Exception:
+            return False
+        for r in runs:
+            if r.get("running") or not r.get("finished_at"):
+                continue
+            try:
+                done = datetime.fromisoformat(r["finished_at"])
+            except (TypeError, ValueError):
+                continue
+            if done.tzinfo is None:
+                done = done.replace(tzinfo=timezone.utc)
+            return datetime.now(timezone.utc) - done < timedelta(hours=self._interval_hours * 0.9)
+        return False
+
     async def _execute_cycle_locked(self, trigger: str = "scheduled") -> ReflectionResult:
         """Run one reflection cycle and record the result."""
+        # Events from a cycle are the system's, not the admin's who pressed
+        # "Run now" (the task copies the request's context): no agent.
+        from epimneme.activity import set_current_agent
+        set_current_agent(None)
         self._running = True
         run_id = await self._record_start(trigger)
         try:
@@ -171,6 +204,13 @@ class ReflectionScheduler:
             self._history.append(result.to_dict())
             await self._record_finish(run_id, result)
             return result
+        except asyncio.CancelledError:
+            # Stopped mid-cycle (a deploy or shutdown): close the row so the
+            # history does not show a run that will never finish.
+            now = datetime.now(timezone.utc)
+            await asyncio.shield(self._record_finish(run_id, ReflectionResult(
+                error="cancelled (the worker was stopping)", started_at=now, finished_at=now)))
+            raise
         finally:
             self._running = False
 

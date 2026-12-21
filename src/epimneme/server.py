@@ -595,11 +595,13 @@ async def api_ui_group_rename(name: str, req: _UIGroupRename, auth: AuthContext 
 
 
 @app.delete("/api/admin/groups/{name}")
-async def api_ui_group_delete(name: str, auth: AuthContext = Depends(require_admin)):
-    """Delete a group. Refused (409) while a live key is in it; the answer
-    names those keys in ``members``. Revoked keys still pointing at it are
-    taken out. Projects are not touched: only the shared grant goes."""
-    r = await get_manager().store.delete_key_group(name)
+async def api_ui_group_delete(name: str, force: bool = False,
+                              auth: AuthContext = Depends(require_admin)):
+    """Delete a group. Refused (409) while a live key is in it, unless
+    ``force=true``, which takes those keys out and deletes the group in one
+    transaction; the 409 names them in ``members``. Revoked keys still
+    pointing at it are taken out. Projects are not touched."""
+    r = await get_manager().store.delete_key_group(name, force=force)
     if r is None:
         raise HTTPException(status_code=404, detail=f"no group '{name}'")
     if not r["deleted"]:
@@ -608,7 +610,8 @@ async def api_ui_group_delete(name: str, auth: AuthContext = Depends(require_adm
                       f"{', '.join(r['members'])}. Take them out of the group first.",
             "members": r["members"]})
     logger.info(f"Admin '{auth.name}' deleted group '{name}'")
-    return {"name": name, "deleted": True, "revoked_members_taken_out": r["revoked_members"]}
+    return {"name": name, "deleted": True, "revoked_members_taken_out": r["revoked_members"],
+            "members_taken_out": r.get("members_taken_out", [])}
 
 
 @app.put("/api/admin/keys/{name}/runs-on")

@@ -50,6 +50,10 @@ class EpMemories extends EpPage {
   }
 
   _loadDetail(id, quiet = false) {
+    // A reload after pin or edit must not land on a different memory the
+    // user has opened since (it would show A's data under B's title and act
+    // on A): only the open memory is loaded.
+    if (id !== this._detailId) return Promise.resolve();
     const path = `/api/memories/${encodeURIComponent(id)}`;
     return this.detail.load(async () => {
       const [memory, v] = await Promise.all([api(path, { signal: this.signal }), api(`${path}/versions`, { signal: this.signal })]);
@@ -225,7 +229,8 @@ class EpMemories extends EpPage {
     // GET /api/memories/{id} is the memory as stored (project, writer, pin),
     // whether or not it is among the rows listed. While it loads, a listed
     // row stands in; nothing can be changed until it has arrived.
-    const full = this.detail.state === 'ok' ? this.detail.data.memory : null;
+    const loaded = this.detail.state === 'ok' ? this.detail.data.memory : null;
+    const full = loaded && loaded.id === id ? loaded : null;
     const m = full || row;
     const title = html`Memory <span class="mono muted">${id.slice(0, 8)}</span>`;
     if (!m) {

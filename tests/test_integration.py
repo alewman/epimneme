@@ -666,7 +666,8 @@ class TestAgentsAdminStore:
         assert await store.delete_key_group("del") == {"deleted": False, "members": ["del-a"]}
         assert await store.get_key_group("del") is not None          # nothing changed
         await store.set_api_key_group("del-a", None)
-        assert await store.delete_key_group("del") == {"deleted": True, "revoked_members": ["del-b"]}
+        assert await store.delete_key_group("del") == {"deleted": True, "revoked_members": ["del-b"],
+                                                       "members_taken_out": []}
         assert await store.get_key_group("del") is None
         keys = {k["name"]: k for k in await store.list_api_keys()}
         assert keys["del-b"]["group_id"] is None                     # no dangling id left
@@ -1042,9 +1043,15 @@ class TestActivityTable:
 class TestReflectionRuns:
     async def test_history_round_trip(self, store: PostgresStore):
         await _truncate_ops(store)
+        import psycopg
+        from epimneme.stores.ops import _REFLECTION_LOCK_KEY
         rid = await store.start_reflection_run("manual", 42)
-        runs = await store.list_reflection_runs()
-        assert runs[0]["running"] is True and runs[0]["trigger"] == "manual"
+        # "running" means a worker holds the reflection lock (review 2026-12-20).
+        async with await psycopg.AsyncConnection.connect(store.dsn, autocommit=True) as lk:
+            await lk.execute("SELECT pg_advisory_lock(%s)", (_REFLECTION_LOCK_KEY,))
+            runs = await store.list_reflection_runs()
+            assert runs[0]["running"] is True and runs[0]["trigger"] == "manual"
+            await lk.execute("SELECT pg_advisory_unlock(%s)", (_REFLECTION_LOCK_KEY,))
         await store.finish_reflection_run(rid, {"gc_obsoleted": 2, "consolidated": 1,
                                                 "conflicts_resolved": 0, "error": None,
                                                 "started_at": "2026-12-20T00:00:00+00:00",
@@ -1259,3 +1266,87 @@ class TestReflectionStaysInOneProject:
             inside.clear(); release.set()
             assert (await ReflectionScheduler(mgr, persist=True).run_now()).error is None
         assert len(await store.list_reflection_runs()) == 2   # the skipped one is not recorded
+
+
+
+# ── Fable review 2026-12-20: fixes ───────────────────────────────────────────
+
+
+class TestReviewFixes20261220:
+    async def test_keys_of_another_owner_cannot_be_cycled_revoked_or_rescoped(self, store: PostgresStore):
+        from epimneme.tenancy import ALL_OWNERS, reset_current_owner, set_current_owner
+        async with store.pool.connection() as conn:
+            for o in ("rv-owner-a", "rv-owner-b"):
+                await conn.execute("INSERT INTO owners (id, name) VALUES (%s, %s) "
+                                   "ON CONFLICT (id) DO NOTHING", (o, o))
+            await conn.commit()
+        raw = await store.create_api_key(name="rv-a-admin", role="admin", owner_id="rv-owner-a")
+        tok = set_current_owner("rv-owner-b")
+        try:
+            assert await store.cycle_api_key("rv-a-admin") is None
+            assert await store.revoke_api_key("rv-a-admin") is False
+            assert await store.update_api_key("rv-a-admin", role="agent", projects=["x"]) is None
+        finally:
+            reset_current_owner(tok)
+        info = await store.validate_api_key(raw)
+        assert info and info["role"] == "admin"            # untouched, still valid
+        tok = set_current_owner("rv-owner-a")
+        try:
+            new = await store.cycle_api_key("rv-a-admin")   # its own owner can
+            assert new and await store.validate_api_key(raw) is None
+        finally:
+            reset_current_owner(tok)
+        # The operator's CLI acts across owners.
+        assert await store.revoke_api_key("rv-a-admin", owner_id=ALL_OWNERS) is True
+
+    async def test_forced_group_delete_takes_members_out_in_one_step(self, store: PostgresStore):
+        await store.create_key_group("rv-force", ["p1"])
+        raw = await store.create_api_key(name="rv-force-k", role="agent", projects=["own"])
+        await store.set_api_key_group("rv-force-k", "rv-force")
+        r = await store.delete_key_group("rv-force", force=True)
+        assert r["deleted"] and r["members_taken_out"] == ["rv-force-k"]
+        assert await store.get_key_group("rv-force") is None
+        info = await store.validate_api_key(raw)
+        assert info["projects"] == ["own"] and not info.get("group_name")
+
+    async def test_hard_delete_and_purge_take_activity_previews_with_them(self, store: PostgresStore):
+        await _truncate_ops(store)
+        a = await store.store_memory(Memory(kind=MemoryKind.FACT, content="secret a"))
+        b = await store.store_memory(Memory(kind=MemoryKind.FACT, content="secret b"))
+        c = await store.store_memory(Memory(kind=MemoryKind.FACT, content="kept c"))
+        await store.insert_activity_events([
+            {**_event(1), "detail": "secret a", "memory_id": a.id},
+            {**_event(2), "detail": "secret b", "memory_id": b.id},
+            {**_event(3), "detail": "kept c", "memory_id": c.id},
+        ])
+        assert await store.hard_delete_memory(a.id)
+        await store.mark_obsolete(b.id)
+        await store.purge_obsolete_memories()
+        async with store.pool.connection() as conn:
+            left = [r["detail"] for r in await (await conn.execute(
+                "SELECT detail FROM activity_events ORDER BY id")).fetchall()]
+        assert left == ["kept c"]
+
+    async def test_pinned_memories_are_never_clustered(self, store: PostgresStore):
+        p = await store.create_project(Project(name="rv-pin-cluster"))
+        vec = [0.0] * 384
+        vec[11] = 1.0
+        ms = [await store.store_memory(Memory(kind=MemoryKind.FACT, project_id=p.id,
+                                              content=f"pin cluster {i}"), embedding=vec)
+              for i in range(3)]
+        assert len(await store.find_similar_clusters(p.id, min_cluster_size=3)) == 1
+        await store.pin_memory(ms[0].id)
+        assert await store.find_similar_clusters(p.id, min_cluster_size=3) == []
+
+    async def test_an_unfinished_run_with_no_lock_holder_is_not_running(self, store: PostgresStore):
+        import psycopg
+        from epimneme.stores.ops import _REFLECTION_LOCK_KEY
+        await _truncate_ops(store)
+        await store.start_reflection_run("scheduled", 1)     # its worker was killed
+        runs = await store.list_reflection_runs()
+        assert runs[0]["running"] is False and "did not finish" in runs[0]["error"]
+        async with await psycopg.AsyncConnection.connect(store.dsn, autocommit=True) as conn:
+            await conn.execute("SELECT pg_advisory_lock(%s)", (_REFLECTION_LOCK_KEY,))
+            assert (await store.list_reflection_runs())[0]["running"] is True
+            await conn.execute("SELECT pg_advisory_unlock(%s)", (_REFLECTION_LOCK_KEY,))
+        assert (await store.list_reflection_runs())[0]["running"] is False

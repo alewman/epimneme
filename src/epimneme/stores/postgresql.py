@@ -749,12 +749,13 @@ class PostgresStore(OpsStoreMixin):
     ) -> list[dict]:
         """Sessions newest-started first, with their project's name, for the
         admin Sessions page. Scoped to the served owner's projects (or one
-        project); with no project, sessions that have none (older rows) are
-        listed too, as ``/api/stats/detailed`` does. ``before`` keeps only
+        project). ``before`` keeps only
         sessions started before that time."""
+        # No "OR s.project_id IS NULL": such a row would show to every owner
+        # (Fable review 2026-12-20). create_session files a session without a
+        # project under the owner's __global__, and migration 006 moved the
+        # old ones, so no row is left out.
         scope, params = self._project_scope(project_id, column="s.project_id")
-        if not project_id:
-            scope = f"({scope} OR s.project_id IS NULL)"
         conditions = [scope]
         if before is not None:
             conditions.append("s.started_at < %s")
@@ -1023,6 +1024,12 @@ class PostgresStore(OpsStoreMixin):
             await conn.execute(
                 "DELETE FROM memory_entities WHERE memory_id = %s", (memory_id,)
             )
+            # The activity feed keeps content previews (writes, recalls, forgets)
+            # for days: a memory deleted for good takes its events with it
+            # (Fable review 2026-12-20).
+            await conn.execute(
+                "DELETE FROM activity_events WHERE memory_id = %s", (memory_id,)
+            )
             result = await conn.execute(
                 "DELETE FROM memories WHERE id = %s", (memory_id,)
             )
@@ -1039,6 +1046,12 @@ class PostgresStore(OpsStoreMixin):
         async with self.pool.connection() as conn:
             await conn.execute(
                 "DELETE FROM memory_entities WHERE memory_id IN "
+                f"(SELECT id FROM memories WHERE obsolete = TRUE AND {scope})",
+                params,
+            )
+            # Purged for good: their activity events (with content previews) go too.
+            await conn.execute(
+                "DELETE FROM activity_events WHERE memory_id IN "
                 f"(SELECT id FROM memories WHERE obsolete = TRUE AND {scope})",
                 params,
             )
@@ -1871,16 +1884,26 @@ class PostgresStore(OpsStoreMixin):
             rows = await cur.fetchall()
         return [dict(r) for r in rows]
 
-    async def revoke_api_key(self, name: str) -> bool:
+    @staticmethod
+    def _key_owner_clause(owner_id: Optional[str]) -> tuple[str, list]:
+        """Keys are changed only inside the served owner (Fable review
+        2026-12-20: by name alone, one owner's admin could cycle another
+        owner's key). ``ALL_OWNERS`` is for the operator's own CLI."""
+        if owner_id == ALL_OWNERS:
+            return "", []
+        return " AND owner_id = %s", [owner_id or current_owner()]
+
+    async def revoke_api_key(self, name: str, owner_id: Optional[str] = None) -> bool:
+        own, own_p = self._key_owner_clause(owner_id)
         async with self.pool.connection() as conn:
             result = await conn.execute(
-                "UPDATE api_keys SET revoked_at = NOW() WHERE name = %s AND revoked_at IS NULL",
-                (name,),
+                "UPDATE api_keys SET revoked_at = NOW() WHERE name = %s AND revoked_at IS NULL" + own,
+                (name, *own_p),
             )
             await conn.commit()
             return result.rowcount > 0
 
-    async def cycle_api_key(self, name: str) -> Optional[str]:
+    async def cycle_api_key(self, name: str, owner_id: Optional[str] = None) -> Optional[str]:
         """Rotate an API key: revoke the old, create a new one with same name/role/projects.
 
         Returns the new raw key, or None if the key wasn't found.
@@ -1889,8 +1912,8 @@ class PostgresStore(OpsStoreMixin):
         async with self.pool.connection() as conn:
             cur = await conn.execute(
                 "SELECT id, role, projects, owner_id, group_id, runs_on FROM api_keys "
-                "WHERE name = %s AND revoked_at IS NULL",
-                (name,),
+                "WHERE name = %s AND revoked_at IS NULL" + self._key_owner_clause(owner_id)[0],
+                (name, *self._key_owner_clause(owner_id)[1]),
             )
             row = await cur.fetchone()
             if row:
@@ -1907,7 +1930,8 @@ class PostgresStore(OpsStoreMixin):
         # Hard-delete the old key so the UNIQUE(name) constraint allows re-creation.
         # (revoke_api_key only sets revoked_at, leaving the row with the same name.)
         async with self.pool.connection() as conn:
-            await conn.execute("DELETE FROM api_keys WHERE name = %s", (name,))
+            await conn.execute("DELETE FROM api_keys WHERE name = %s AND owner_id = %s",
+                               (name, owner_id))
             await conn.commit()
         raw = await self.create_api_key(
             name=name, role=role, projects=projects, owner_id=owner_id
@@ -1917,15 +1941,15 @@ class PostgresStore(OpsStoreMixin):
             # its shared grant and hand-off bucket.
             async with self.pool.connection() as conn:
                 await conn.execute(
-                    "UPDATE api_keys SET group_id = %s WHERE name = %s",
-                    (row["group_id"], name),
+                    "UPDATE api_keys SET group_id = %s WHERE name = %s AND owner_id = %s",
+                    (row["group_id"], name, owner_id),
                 )
                 await conn.commit()
         if aliases or row.get("runs_on"):
             async with self.pool.connection() as conn:
                 cur = await conn.execute(
                     "UPDATE api_keys SET runs_on = %s WHERE name = %s AND revoked_at IS NULL "
-                    "RETURNING id", (row.get("runs_on"), name))
+                    "AND owner_id = %s RETURNING id", (row.get("runs_on"), name, owner_id))
                 new = await cur.fetchone()
                 for a in aliases:
                     await conn.execute(
@@ -1987,6 +2011,12 @@ class PostgresStore(OpsStoreMixin):
                     "UPDATE api_keys SET group_id = NULL WHERE name = %s AND owner_id = %s",
                     (key_name, owner))
             else:
+                # Share-lock the group row first: a delete holds it FOR UPDATE,
+                # so this waits for the delete and then finds no group, instead
+                # of pointing the key at a group that is gone (Fable review).
+                await conn.execute(
+                    "SELECT id FROM key_groups WHERE name = %s AND owner_id = %s FOR SHARE",
+                    (group_name, owner))
                 cur = await conn.execute(
                     """UPDATE api_keys SET group_id = (
                            SELECT id FROM key_groups WHERE name = %s AND owner_id = %s)
@@ -2086,8 +2116,11 @@ class PostgresStore(OpsStoreMixin):
         logger.info(f"Key group '{name}' renamed to '{new_name}'")
         return True
 
-    async def delete_key_group(self, name: str) -> Optional[dict]:
-        """Delete one of the served owner's groups if no live key is in it.
+    async def delete_key_group(self, name: str, force: bool = False) -> Optional[dict]:
+        """Delete one of the served owner's groups if no live key is in it,
+        or with ``force`` take every key out of it first, in the same
+        transaction (Fable review 2026-12-20: one request per key left half a
+        delete behind when a later step failed).
 
         Returns None if there is no such group, ``{"deleted": False,
         "members": [...]}`` when live keys are still in it (nothing changed),
@@ -2107,14 +2140,15 @@ class PostgresStore(OpsStoreMixin):
                 (g["id"],))
             keys = await cur.fetchall()
             live = [k["name"] for k in keys if not k["revoked_at"]]
-            if live:
+            if live and not force:
                 await conn.rollback()
                 return {"deleted": False, "members": live}
             await conn.execute("UPDATE api_keys SET group_id = NULL WHERE group_id = %s", (g["id"],))
             await conn.execute("DELETE FROM key_groups WHERE id = %s", (g["id"],))
             await conn.commit()
-        logger.info(f"Key group '{name}' deleted")
-        return {"deleted": True, "revoked_members": [k["name"] for k in keys]}
+        logger.info(f"Key group '{name}' deleted" + (f", taking out {live}" if live else ""))
+        return {"deleted": True, "revoked_members": [k["name"] for k in keys if k["revoked_at"]],
+                "members_taken_out": live}
 
     async def set_api_key_runs_on(self, name: str, runs_on: Optional[str]) -> bool:
         """Set (or clear with None) the admin's "runs on" note of a live key
@@ -2202,12 +2236,14 @@ class PostgresStore(OpsStoreMixin):
         name: str,
         role: Optional[str] = None,
         projects: Optional[list[str]] = None,
+        owner_id: Optional[str] = None,
     ) -> Optional[dict]:
-        """Update an API key's role and/or project scope."""
+        """Update an API key's role and/or project scope (inside the owner)."""
+        own, own_p = self._key_owner_clause(owner_id)
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT id, name, role, projects FROM api_keys WHERE name = %s AND revoked_at IS NULL",
-                (name,),
+                "SELECT id, name, role, projects FROM api_keys WHERE name = %s AND revoked_at IS NULL" + own,
+                (name, *own_p),
             )
             row = await cur.fetchone()
             if not row:
@@ -2707,6 +2743,7 @@ class PostgresStore(OpsStoreMixin):
                        simhash
                    FROM memories
                    WHERE NOT obsolete AND embedding IS NOT NULL
+                     AND NOT COALESCE(pinned, FALSE)  -- a pin is kept as written (review 2026-12-20)
                      {proj_filter}
                    ORDER BY created_at ASC
                    LIMIT 2000""",
@@ -2739,6 +2776,7 @@ class PostgresStore(OpsStoreMixin):
                        WHERE p.id = %s
                          AND m.id != p.id
                          AND NOT m.obsolete
+                         AND NOT COALESCE(m.pinned, FALSE)
                          AND m.embedding IS NOT NULL
                          {proj_filter_q}
                          AND 1 - (m.embedding <=> p.embedding) >= %s

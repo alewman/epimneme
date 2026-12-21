@@ -80,7 +80,9 @@ async def cmd_list_keys(args: argparse.Namespace) -> None:
 async def cmd_revoke_key(args: argparse.Namespace) -> None:
     store = await get_store()
     try:
-        if await store.revoke_api_key(args.name):
+        # The operator's CLI acts across owners; the HTTP routes do not.
+        from epimneme.tenancy import ALL_OWNERS
+        if await store.revoke_api_key(args.name, owner_id=ALL_OWNERS):
             print(f"API key '{args.name}' revoked.")
         else:
             print(f"API key '{args.name}' not found or already revoked.")

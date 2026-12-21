@@ -21,6 +21,11 @@ from __future__ import annotations
 import json
 from typing import Any, Optional
 
+# Postgres advisory-lock key a worker holds while it runs a reflection cycle
+# (scheduler.py takes it; list_reflection_runs reads it as "running"). Any
+# fixed number works; this is "refl" in ASCII.
+_REFLECTION_LOCK_KEY = 0x7265666C
+
 # Slug for messages with no thread: tag (the same as boards-model.js NO_THREAD).
 NO_THREAD = "-"
 
@@ -208,17 +213,35 @@ class OpsStoreMixin:
     async def list_reflection_runs(self, limit: int = 20) -> list[dict]:
         async with self.pool.connection() as conn:
             cur = await conn.execute(
-                "SELECT id, started_at, finished_at, trigger, pid, result, "
-                "(finished_at IS NULL AND started_at > NOW() - INTERVAL '6 hours') AS running "
-                "FROM reflection_runs ORDER BY id DESC LIMIT %s",
-                (limit,),
+                # A run is "running" only while a worker holds the reflection
+                # advisory lock (scheduler._LOCK_KEY), and only the newest
+                # unfinished row. A run whose worker was killed or cancelled
+                # mid-cycle (a deploy) never finished its row; it used to
+                # read as running for 6 h and disable "Run now" (Fable
+                # review 2026-12-20). A bigint key k is held as classid = k>>32,
+                # objid = k & 0xffffffff, objsubid = 1.
+                """WITH held AS (
+                       SELECT EXISTS (SELECT 1 FROM pg_locks
+                                      WHERE locktype = 'advisory' AND granted
+                                        AND database = (SELECT oid FROM pg_database
+                                                        WHERE datname = current_database())
+                                        AND classid = (%s::bigint >> 32)::oid
+                                        AND objid = (%s::bigint & 4294967295)::oid
+                                        AND objsubid = 1) AS on),
+                   newest AS (SELECT max(id) AS id FROM reflection_runs WHERE finished_at IS NULL)
+                   SELECT r.id, r.started_at, r.finished_at, r.trigger, r.pid, r.result,
+                          (r.finished_at IS NULL AND held.on AND r.id = newest.id) AS running
+                   FROM reflection_runs r, held, newest
+                   ORDER BY r.id DESC LIMIT %s""",
+                (_REFLECTION_LOCK_KEY, _REFLECTION_LOCK_KEY, limit),
             )
             rows = await cur.fetchall()
         out = []
         for r in rows:
             res = r["result"] if isinstance(r["result"], dict) else json.loads(r["result"] or "{}")
             if r["finished_at"] is None and not r["running"]:
-                # Started, never finished, and long ago: its worker stopped.
+                # Started, never finished, and no worker holds the lock: its
+                # worker stopped or was killed mid-cycle.
                 res = {**res, "error": res.get("error") or "did not finish (its worker stopped?)"}
             out.append({
                 **res,

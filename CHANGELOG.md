@@ -36,6 +36,13 @@ All notable changes to this project will be documented here. The format is based
 - OCI image labels on the Dockerfile.
 
 ### Fixed
+- From the Fable review of 2026-12-20:
+  - Keys are revoked, cycled and re-scoped only inside the caller's owner. By name alone, one owner's admin could cycle another owner's key and receive a working raw key. The operator's CLI `revoke-key` still acts across owners.
+  - Agents & groups: saving a group's projects sends only what changed (PATCH under a row lock), so a project a member claimed in the meantime is kept. "Take out and delete" is one request (`DELETE /api/admin/groups/{name}?force=true`, one transaction). Putting a key in a group share-locks the group row, so it cannot race a delete and point at a group that is gone.
+  - Reflection: a run counts as running only while a worker holds the reflection lock, so a cycle killed by a deploy no longer reads "running" for 6 hours. A cancelled cycle closes its row. A scheduled cycle is skipped when another worker finished one within 90% of the interval. Cycle events carry no agent. Pinned memories are never clustered or merged.
+  - A memory deleted for good, or purged, takes its activity events (with their content previews) with it, and the hard-delete event keeps no preview.
+  - Memories: a reload after pin or edit no longer lands on a different memory opened meanwhile, and the drawer shows loaded data only for the memory in its title.
+  - Sessions list: removed a clause that would have shown sessions with no project to every owner (none exist today).
 - Reflection no longer merges across projects or merges board messages. Its "memories with no project" pass called `find_similar_clusters(project_id=None)`, which since owners means every project of the owner, log-mode boards included; it now visits each owner's `__global__` project like any other, acting as that project's owner. Nothing on the live boards had been merged (checked 2026-12-20).
 - One reflection cycle at a time across all workers: a Postgres advisory lock on a connection of its own; a worker that finds it taken skips that cycle and records nothing.
 - Editing a memory (`PUT /api/memories/{id}`, the store's `update_memory`) made the new version unpinned; the pin is now kept.
