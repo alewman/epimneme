@@ -118,9 +118,9 @@ class EpMemories extends EpPage {
         <button class="btn" type="button" aria-pressed=${String(!!q.pinned)}
           title=${q.q ? 'A search filters the rows on this page' : 'Only pinned memories'}
           @click=${() => setQuery({ pinned: q.pinned ? '' : '1', offset: '' }, { replace: true })}>Pinned only</button>
-        <button class="btn" type="button" aria-pressed=${String(!!(q.all && !q.project))}
+        ${q.q ? html`<button class="btn" type="button" aria-pressed=${String(!!(q.all && !q.project))}
           title="Search every project you can read, not only the memories in no project"
-          @click=${() => setQuery({ all: q.all && !q.project ? '' : '1', project: '', offset: '', id: '' }, { replace: true })}>Search all projects</button>
+          @click=${() => setQuery({ all: q.all && !q.project ? '' : '1', project: '', offset: '', id: '' }, { replace: true })}>Search all projects</button>` : nothing}
       </div>
     </div>`;
   }
@@ -149,7 +149,7 @@ class EpMemories extends EpPage {
         { label: 'Kind', cell: (m) => m.kind },
         { label: 'Project', cell: (m) => {
           const n = this._projectOf(m);
-          return n ? html`<span class="mono">${n}</span>` : html`<span class="muted">${m.project_id ? 'unknown' : 'none'}</span>`;
+          return n ? html`<span class="mono">${n}</span>` : html`<span class="muted">${m.project_id && !('project' in m) ? 'unknown' : 'none'}</span>`;
         } },
         { label: 'Written by', cls: 'nowrap', cell: (m) => this._by(m) },
         { label: 'Created', cls: 'nowrap', cell: (m) => when(m.created_at) },

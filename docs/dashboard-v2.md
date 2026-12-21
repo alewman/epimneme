@@ -141,25 +141,31 @@ server knows nothing of it. `boards-model.js` holds the reading:
 
 ## What is left
 
+Closed 2026-12-20 (track A, memories and knowledge): `GET /api/memories/{id}` (the drawer shows
+project, writer and pin for any memory opened by id, and can change it; an obsolete version
+links to the current one); `all_projects=true` on search; `pinned` on `recent`; a pin kept on
+a new version; `q` on `/api/entities`; `GET /api/admin/sessions` (pages of 50, `offset` or
+`before`) and `GET /api/sessions/{id}`, so the Sessions page pages back and opens any session
+from a link.
+
 Known limits of the three pages (each is a server gap, deliberately not papered over):
 
-- **Search covers one project.** `/api/memories/search` with no project searches only the
-  memories that belong to none. The page says so. A cross-project search needs a server change.
-- **"Pinned only" filters the page shown**, since `recent` has no pinned filter.
-- **A memory opened by id** that is not among the listed rows shows its text and versions but
-  not its project, writer or pin, and cannot be changed: there is no `GET /api/memories/{id}`.
+- **Search across projects is a toggle** ("Search all projects", `all=1` in the address). The
+  server default is unchanged: `/api/memories/search` with no project searches only the memories
+  in no project, because agents depend on it; the page passes `all_projects=true` (closed
+  2026-12-20). "Pinned only" filters on the server when browsing (`recent?pinned=true`); a
+  search has no pinned filter on the server, so there it still filters the page shown.
+- **Browsing all projects, a memory in no project shows "unknown" project:** `recent` rows carry
+  only the id of the owner's no-project space, which `/api/projects` does not list. A search
+  over all projects and the drawer (`GET /api/memories/{id}`) carry the name and show "none".
 - **Boards read at most 2,000 messages per board** (four calls of 500) and group them in the
   browser. A longer board needs a server-side thread index.
 - **Overview "Key last used"** matches a `to:` name to a key of exactly that name; `coordinator`
   and `coordinator-emu` do not match. A name-to-key mapping belongs with Agents & groups.
 - **Activity** is one worker's in-memory buffer (said on the card); events carry no agent name.
-- **A pin is not carried to a new version** when a memory is edited (server behaviour, seen while
-  testing; not changed here).
-- **Sessions show the 50 most recent plus the open ones.** There is no call to list older
-  sessions or read one by id, so a session outside those cannot be opened from a link.
-- **Entities: the name filter covers the page shown** (200 per page), since `/api/entities`
-  has no name search. Connected entities from `explore` carry no project, so their links
-  assume the project of the entity they were reached from.
+- **Entities: connected entities from `explore` carry no project**, so their links assume the
+  project of the entity they were reached from. (The name filter searches the whole set on the
+  server since 2026-12-20: `/api/entities?q=`.)
 - **Entities: a name in a project and in no project** (fixed 2026-12-19, 57b001e). `relate`
   takes a project and a project's entity wins over a global one of the same name; 214 global
   copies were merged into their project entity, 224 shared names remain global. Drawer route:
